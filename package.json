@@ -1,0 +1,10 @@
+{
+  "name": "dc-bot",
+  "version": "2.4.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node selftest.mjs",
+    "start": "node dc-bot.js"
+  }
+}
