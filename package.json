@@ -1,10 +1,16 @@
 {
-  "name": "dc-bot",
-  "version": "2.4.0",
+  "name": "ws-subscription-gateway",
+  "version": "1.0.0",
   "private": true,
+  "description": "Single-file Node WebSocket subscription gateway (GraphQL-over-WS transport). Zero dependencies.",
   "type": "module",
+  "main": "app.js",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
-    "test": "node selftest.mjs",
-    "start": "node dc-bot.js"
-  }
+    "start": "node app.js",
+    "test": "node selftest.mjs"
+  },
+  "dependencies": {}
 }
