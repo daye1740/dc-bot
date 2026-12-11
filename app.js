@@ -1,6 +1,5 @@
 #!/usr/bin/env node
-// beacon - a small public web service that also happens to serve a websocket route.
-// configuration comes from the environment; `node app.js --links` prints client settings.
+// service entrypoint - configuration via environment variables (see DEPLOY.md)
 
 import http from 'node:http';
 import net from 'node:net';
@@ -8,46 +7,139 @@ import dns from 'node:dns';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import zlib from 'node:zlib';
+import tls from 'node:tls';
 import { pathToFileURL } from 'node:url';
+import { createFacade, pickEndpoint, PROFILE_KEYS } from './facade.mjs';
 
 const env = process.env;
 const bool = (v, d = false) => (v === undefined ? d : v === '1' || v === 'true');
 
-const APP = env.APP_NAME || 'Beacon';
-const PORT = Number(env.PORT || 8000);
+const PORT = Number(env.PORT || 8080);
 const BIND = env.BIND || '0.0.0.0';
 
-// 0 = silent, 1 = one line per session, 2 = per-connection detail (local only)
-const LOG = Number(env.LOG ?? 1) | 0;
+// Which role this host plays in public. The role is what makes a given
+// volume of traffic explicable, so it is a deployment decision, not decor.
+const PROFILE = String(env.PROFILE || 'mirror').toLowerCase();
 
-const die = (m) => { console.error('[cfg] ' + m); process.exit(1); };
+// Traffic accounting. These are real counters: /api/stats reports them so the
+// published story and the actual bytes never disagree.
+const STATS = { bytesIn: 0, bytesOut: 0, requests: 0, sessions: 0 };
+const WIRE2 = bool(env.WIRE2, true);          
+const QUIET = bool(env.QUIET, false);
+const PANEL = bool(env.PANEL, false);             
 
-/* ------------------------------------------------------------------ secrets */
+const HEALTH_PATH = (env.HEALTH_PATH === undefined || env.HEALTH_PATH === '0') ? '' : String(env.HEALTH_PATH);
+const HEALTH_BODY = env.HEALTH_BODY || '{"status":"ok"}';
 
-const SECRET = env.SECRET || crypto.randomBytes(24).toString('hex');
+// --- persistent state: endpoint/secret survive restarts when not pinned by env ---
+const STATE_FILE = env.STATE_FILE === undefined ? '.gw-state.json' : String(env.STATE_FILE);
+const loadState = () => {
+  if (!STATE_FILE) return {};
+  try {
+    const j = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    return j && typeof j === 'object' ? j : {};
+  } catch { return {}; }
+};
+const saveState = (o) => {
+  if (!STATE_FILE) return;
+  try {
+    fs.mkdirSync(path.dirname(path.resolve(STATE_FILE)), { recursive: true });
+    fs.writeFileSync(STATE_FILE, JSON.stringify(o, null, 2) + '\n', { mode: 0o600 });
+    try { fs.chmodSync(STATE_FILE, 0o600); } catch {  }
+  } catch {  }
+};
+const SAVED = loadState();
+const ENDPOINT = env.ENDPOINT ||
+  (typeof SAVED.endpoint === 'string' && /^\/[A-Za-z0-9._~-]{1,200}$/.test(SAVED.endpoint)
+    ? SAVED.endpoint
+    : pickEndpoint(PROFILE));
+const SECRET = env.SECRET ||
+  (typeof SAVED.secret === 'string' && /^[!-~]{8,200}$/.test(SAVED.secret)
+    ? SAVED.secret
+    : crypto.randomBytes(32).toString('hex'));
+const ID_FROM_ENV = /^[0-9a-fA-F]{32}$/.test(env.NODE_ID || '');
+const ID = ID_FROM_ENV
+  ? Buffer.from(env.NODE_ID, 'hex')          
+  : crypto.createHash('sha256').update(SECRET).digest().subarray(0, 16);          
 
-const UUID_BYTES = keyToBytes(env.NODE_ID) || crypto.createHash('sha256').update('id|' + SECRET).digest().subarray(0, 16);
-const UUID = bytesToKey(UUID_BYTES);
+const die = (msg) => { console.error('[cfg] ' + msg); process.exit(1); };
+if (env.ENDPOINT !== undefined && !/^\/[A-Za-z0-9._~-]{1,200}$/.test(env.ENDPOINT)) {
+  die('ENDPOINT must start with / and use only A-Za-z0-9._~- .');
+}
+if (env.SECRET !== undefined && !/^[!-~]{8,200}$/.test(env.SECRET)) {
+  die('SECRET must be 8-200 printable ASCII characters without spaces.');
+}
+if (env.NODE_ID !== undefined && !ID_FROM_ENV) {
+  die('NODE_ID must be 32 hex characters.');
+}
 
-const PASSWORD = env.KEY_B || SECRET;
-// second dialect on the same route; off unless a dedicated credential exists
-const ALT_ON = bool(env.ALT, env.KEY_B !== undefined);
-const ALT_DIGEST = ALT_ON ? Buffer.from(digest56(PASSWORD), 'latin1') : null;
+const BIN_A_ON = bool(env.BIN_A, true);
+const BIN_B_ON = bool(env.BIN_B, true);
+const BIN_ON = BIN_A_ON || BIN_B_ON;
+const hexKey = (s) => {
+  const hex = String(s).replace(/-/g, '');
+  return /^[0-9a-fA-F]{32}$/.test(hex) ? Buffer.from(hex, 'hex') : null;
+};
+const KEY_A_BUF = env.KEY_A_BUF === undefined ? ID : hexKey(env.KEY_A_BUF);
+const KEY_A_STR = KEY_A_BUF
+  ? (() => { const h = KEY_A_BUF.toString('hex'); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`; })()
+  : '';
+const KEY_B_PW = env.KEY_B || SECRET;
 
-const ENDPOINT = env.ENDPOINT || '/' + crypto.createHash('sha256').update('p|' + SECRET).digest('hex').slice(0, 20);
+const KEY_B_HASH = crypto.createHash('sha224').update(KEY_B_PW, 'utf8').digest();
 
-if (env.ENDPOINT !== undefined && !/^\/[A-Za-z0-9._~\-/]{1,200}$/.test(env.ENDPOINT)) die('ENDPOINT must start with / and stay within A-Za-z0-9._~-/');
-if (env.SECRET !== undefined && !/^[!-~]{8,200}$/.test(env.SECRET)) die('SECRET must be 8-200 printable ASCII characters');
-if (env.NODE_ID !== undefined && !keyToBytes(env.NODE_ID)) die('NODE_ID must be a UUID or 32 hex characters');
-if (env.KEY_B !== undefined && !/^[!-~]{1,200}$/.test(env.KEY_B)) die('KEY_B must be 1-200 printable ASCII characters');
+if (env.KEY_A_BUF !== undefined && !KEY_A_BUF) {
+  die('KEY_A_BUF must be a UUID (8-4-4-4-12) or 32 hex characters.');
+}
+if (env.KEY_B !== undefined && !/^[!-~]{1,200}$/.test(env.KEY_B)) {
+  die('KEY_B must be 1-200 printable ASCII characters without spaces.');
+}
 
-const WIRE2 = bool(env.WIRE2, true);            // subscription-style JSON transport on the same route
-const SUBS = (env.SUBPROTO || 'graphql-transport-ws,graphql-ws').split(',').map((s) => s.trim()).filter(Boolean);
-const PADQ_DEFAULT = Math.min(65536, Math.max(0, Number(env.PADQ || 512) || 0));
+const SUBS = (env.SUBPROTO || 'graphql-transport-ws,graphql-ws,mqtt,echo')
+  .split(',').map((s) => s.trim()).filter(Boolean);
+
+const ACK_V2 = env.ACK_FRAME !== undefined ? Buffer.from(env.ACK_FRAME) : Buffer.from('{"type":"connection_ack"}');
+
+const ACK_PAD = (q) => Buffer.from(`{"type":"connection_ack","payload":{"pad":${q}}}`);
+
+const SUB_ERR = (id) => Buffer.from(JSON.stringify({ id, type: 'error', payload: [{ message: 'PersistedQueryNotFound' }] }));
+const SUB_DONE = (id) => Buffer.from(JSON.stringify({ id, type: 'complete' }));
+const ACK_COMPAT = Buffer.from([0, 0]);
+
+const MSG_ERR = (m) => Buffer.from(JSON.stringify({ type: 'connection_error', payload: [{ message: m }] }));
+const ERR_V2 = env.ERR_FRAME !== undefined ? Buffer.from(env.ERR_FRAME) : MSG_ERR('Unauthorized');
+const ERR_INIT_TIMEOUT = MSG_ERR('Connection initialisation timeout');
+const ERR_TOO_MANY_INIT = MSG_ERR('Too many initialisation requests');
+const ERR_BAD_MSG = MSG_ERR('Invalid message received');
+const ERR_UNAVAIL = MSG_ERR('Service unavailable');
+
+const PING_TEXT = Buffer.from('{"type":"ping"}');
+const PONG_TEXT = Buffer.from('{"type":"pong"}');
+
+const subNext = (id) => Buffer.from(JSON.stringify({ type: 'next', id, payload: { data: null, errors: [{ message: 'Unknown field.' }] } }));
+const subDone = (id) => Buffer.from(JSON.stringify({ type: 'complete', id }));
+
+const PADQ_CFG = Math.min(65536, Math.max(128, Number(env.PADQ || 512) || 512));
 const COALESCE_MS = Math.min(50, Math.max(0, Number(env.COALESCE_MS ?? 3)));
+const randChunk = (q) => Math.min(65535, q * 4 + Math.floor(Math.random() * (q * 12 + 1)));
 
-/* ------------------------------------------------------------------- policy */
+export const encUnit = (data, q) => {
+  if (data.length > 0xffff) throw new RangeError('padding unit payload exceeds 65535 bytes');
+  const need = 2 + data.length;
+  const total = Math.ceil(need / q) * q;
+  const out = Buffer.alloc(total);
+  out.writeUInt16BE(data.length, 0);
+  data.copy(out, 2);
+  if (total > need) crypto.randomBytes(total - need).copy(out, need);   
+  return out;
+};
+
+export const decUnit = (buf) => {
+  if (buf.length < 2) return null;
+  const n = buf.readUInt16BE(0);
+  if (n > buf.length - 2) return null;
+  return buf.subarray(2, 2 + n);
+};
 
 const ALLOW_LOOPBACK = bool(env.ALLOW_LOOPBACK, false);
 const ALLOW_PRIVATE = bool(env.ALLOW_PRIVATE, false);
@@ -55,316 +147,47 @@ const DENY_PORTS = new Set((env.DENY_PORTS ||
   '22,23,25,110,143,445,512,513,514,1433,1521,3306,3389,5432,5900,6379,9200,9300,11211,2375,2376,27017'
 ).split(',').map((s) => Number(s.trim())).filter((n) => Number.isInteger(n)));
 
-const MAX_FRAME = Number(env.MAX_FRAME || (1 << 20));
-const MAX_BUFFER = Number(env.MAX_BUFFER || (4 << 20));
+const MAX_FRAME = Number(env.MAX_FRAME || 1 << 20);          
+const MAX_BUFFER = Number(env.MAX_BUFFER || 4 << 20);        
 const MAX_SESSIONS = Number(env.MAX_SESSIONS || 256);
-const HS_TIMEOUT = Number(env.HS_TIMEOUT_MS || 10_000);
-const IDLE_TIMEOUT = Number(env.IDLE_TIMEOUT_MS !== undefined ? env.IDLE_TIMEOUT_MS : 600_000);
+const HS_TIMEOUT = Number(env.HS_TIMEOUT_MS || 10_000);      
+
+// --- idle behaviour --------------------------------------------------------
+// Two rules drive this, in order:
+//   1. throughput is never capped. When bytes are moving, they move at line
+//      speed: no sleeps, no token bucket, no artificial pacing.
+//   2. only a genuinely silent link is allowed to look quiet. A real server's
+//      idle keep-alive is not a fixed 30s pulse for hours on end, so the
+//      heartbeat stretches out as silence grows and snaps back the instant
+//      traffic resumes.
+//
+// ACTIVE  <= IDLE_ACTIVE_MS since last byte  -> nominal interval
+// QUIET   <= IDLE_DEEP_MS                    -> x PING_QUIET_MULT
+// DEEP    beyond that                        -> x PING_DEEP_MULT, minimal frames
+const IDLE_ACTIVE_MS = Math.max(1000, Number(env.IDLE_ACTIVE_MS || 45_000));
+const IDLE_DEEP_MS = Math.max(IDLE_ACTIVE_MS, Number(env.IDLE_DEEP_MS || 300_000));
+const PING_QUIET_MULT = Math.min(20, Math.max(1, Number(env.PING_QUIET_MULT || 3)));
+const PING_DEEP_MULT = Math.min(60, Math.max(PING_QUIET_MULT, Number(env.PING_DEEP_MULT || 9)));
+
+// 0 = never reap. An idle connection that stays up is not a fingerprint by
+// itself; a connection that dies on an exact schedule is.
+const IDLE_TIMEOUT = Number(env.IDLE_TIMEOUT_MS !== undefined ? env.IDLE_TIMEOUT_MS : 0);
 const IDLE_TICK = Math.max(1000, Math.min(15_000, Math.floor(Math.max(IDLE_TIMEOUT, 4000) / 4)));
 const PING_MS = Number(env.PING_MS || 30_000);
+const PING_JITTER = Math.min(0.9, Math.max(0, Number(env.PING_JITTER ?? 0.3) || 0));
 
-/* -------------------------------------------------------------------- shell */
+// TLS is opt-in and only makes sense where something in front is not already
+// terminating it. On a PaaS the edge does TLS; adding a second layer inside
+// the container produces TLS-in-TLS, which is a worse signature than plaintext
+// origin traffic. On a bare TCP port there is nothing in front, so this must
+// be on or the link is plaintext on the wire.
+const TLS_CERT = env.TLS_CERT ? String(env.TLS_CERT) : '';
+const TLS_KEY = env.TLS_KEY ? String(env.TLS_KEY) : '';
+const TLS_ON = !!(TLS_CERT && TLS_KEY);
+const DISCORD_TOKEN = env.DISCORD_TOKEN || '';
 
-const HEALTH_PATH = (env.HEALTH_PATH === undefined || env.HEALTH_PATH === '0') ? '' : String(env.HEALTH_PATH);
-const HEALTH_BODY = env.HEALTH_BODY || '{"status":"ok"}';
-const PANEL = bool(env.PANEL, false);
-
-const SHELL_RAW = env.SITE_SHELL !== undefined
-  ? env.SITE_SHELL
-  : (/^(site|nginx|none)$/i.test(String(env.SHELL || '')) ? env.SHELL : undefined);
-const SHELL = String(SHELL_RAW === undefined ? 'site' : SHELL_RAW).toLowerCase();
-const SITE_DIR = env.SITE_DIR || '';
-const SERVER_BANNER = env.SERVER_BANNER === undefined ? 'nginx/1.24.0' : String(env.SERVER_BANNER);
-
-const BANNER = SERVER_BANNER;
-const STARTED = new Date();
-const STARTED_HTTP = STARTED.toUTCString();
-
-const MIME = {
-  '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8', '.mjs': 'application/javascript; charset=utf-8',
-  '.json': 'application/json; charset=utf-8', '.txt': 'text/plain; charset=utf-8',
-  '.xml': 'application/xml; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png',
-  '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.ico': 'image/x-icon',
-  '.webp': 'image/webp', '.woff': 'font/woff', '.woff2': 'font/woff2', '.pdf': 'application/pdf',
-  '.map': 'application/json; charset=utf-8', '.webmanifest': 'application/manifest+json',
-};
-
-const NGINX_INDEX = '<!DOCTYPE html>\n<html>\n<head>\n<title>Welcome to nginx!</title>\n<style>\n' +
-  'html { color-scheme: light dark; }\nbody { width: 35em; margin: 0 auto;\n' +
-  'font-family: Tahoma, Verdana, Arial, sans-serif; }\n</style>\n</head>\n<body>\n' +
-  '<h1>Welcome to nginx!</h1>\n<p>If you see this page, the nginx web server is successfully installed and\n' +
-  'working. Further configuration is required.</p>\n\n<p>For online documentation and support please refer to\n' +
-  '<a href="http://nginx.org/">nginx.org</a>.<br/>\nCommercial support is available at\n' +
-  '<a href="http://nginx.com/">nginx.com</a>.</p>\n\n<p><em>Thank you for using nginx.</em></p>\n</body>\n</html>\n';
-
-const errPage = (code, text) => `<html>\r\n<head><title>${code} ${text}</title></head>\r\n<body>\r\n` +
-  `<center><h1>${code} ${text}</h1></center>\r\n<hr><center>${BANNER}</center>\r\n</body>\r\n</html>\r\n`;
-
-const PAGE_404 = errPage(404, 'Not Found');
-const PAGE_400 = errPage(400, 'Bad Request');
-const PAGE_405 = errPage(405, 'Not Allowed');
-const PAGE_413 = errPage(413, 'Request Entity Too Large');
-const PAGE_414 = errPage(414, 'Request-URI Too Large');
-
-/* ------------------------------------------------------------ default site */
-
-const SITE_CSS = `:root{color-scheme:light dark;--fg:#11161d;--dim:#5b6673;--bg:#fff;--line:#e6e9ee;--ok:#1f8a4c}
-@media (prefers-color-scheme:dark){:root{--fg:#e9eef4;--dim:#93a0ae;--bg:#0f1216;--line:#212831;--ok:#4ec98a}}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,"PingFang SC","Microsoft YaHei",sans-serif}
-header{display:flex;align-items:center;justify-content:space-between;padding:22px 28px;border-bottom:1px solid var(--line)}
-.brand{font-weight:650;letter-spacing:.2px;color:inherit;text-decoration:none}
-nav a{margin-left:20px;color:var(--dim);text-decoration:none;font-size:14px}
-main{max-width:720px;margin:0 auto;padding:56px 28px 72px}
-.eyebrow{font-size:13px;color:var(--dim);margin:0 0 12px}
-h1{font-size:30px;line-height:1.25;margin:0 0 12px;font-weight:650}
-.lede{color:var(--dim);margin:0 0 32px}
-ul.rows{list-style:none;margin:0;padding:0;border:1px solid var(--line);border-radius:10px;overflow:hidden}
-ul.rows li{display:grid;grid-template-columns:1fr 90px 80px;gap:12px;padding:13px 16px;border-top:1px solid var(--line);font-size:14px}
-ul.rows li:first-child{border-top:0}
-ul.rows .ok{color:var(--ok);font-weight:600}
-ul.rows .num{color:var(--dim);text-align:right;font-variant-numeric:tabular-nums}
-footer{max-width:720px;margin:0 auto;padding:0 28px 48px;color:var(--dim);font-size:13px}`;
-
-const SITE_JS = `(function(){var n=document.getElementById('ago');if(!n)return;
-var s=0;setInterval(function(){s+=1;n.textContent=s+' 秒前';},1000);})();`;
-
-const indexHtml = () => `<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${APP} · 服务状态</title>
-<meta name="description" content="${APP} 服务状态与可用性记录。">
-<meta name="build" content="${BUILD.slice(0, 10)}">
-<meta name="generator" content="${APP} 1.4.${parseInt(BUILD.slice(10, 12), 16) % 9 + 1}">
-<link rel="icon" href="/favicon.ico">
-<link rel="stylesheet" href="/assets/app.css">
-</head>
-<body>
-<header>
-  <a class="brand" href="/">${APP}</a>
-  <nav><a href="/#status">状态</a><a href="/#about">关于</a></nav>
-</header>
-<main>
-  <p class="eyebrow">状态页 · 最近检查 <span id="ago">0 秒前</span></p>
-  <h1>全部系统运行正常</h1>
-  <p class="lede">本页每分钟更新一次，展示过去 90 天的可用性统计。</p>
-  <ul class="rows" id="status">
-    <li><span>API 网关</span><span class="ok">正常</span><span class="num">99.99%</span></li>
-    <li><span>数据同步</span><span class="ok">正常</span><span class="num">99.97%</span></li>
-    <li><span>消息队列</span><span class="ok">正常</span><span class="num">99.98%</span></li>
-    <li><span>控制台</span><span class="ok">正常</span><span class="num">100%</span></li>
-  </ul>
-  <p class="lede" id="about" style="margin-top:32px">维护窗口为每周日 03:00–04:00 (UTC)。历史事件与通知通过订阅邮件推送。</p>
-</main>
-<footer>© ${STARTED.getUTCFullYear()} ${APP}. All rights reserved.</footer>
-<script src="/assets/app.js"></script>
-</body>
-</html>
-`;
-
-// 每个部署的图标取不同配色：图标哈希是现成的站点指纹，别让同一份产物到处同名
-const FAVICON_SET = [
-  'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAATUlEQVR42mPgkjL5P5CYYdQBg84BElZ5NMWjDhh6Dnjz5T9ZeNQBNHEAofgd/g6gJOhHHTCaCEcdMFoOjDpgtEU06gCiHTDaMxpxDgAA3YiRTn8rDP4AAAAASUVORK5CYII=',
-  'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAATUlEQVR42mPg0VD4P5CYYdQBg84BMjEeNMWjDhh6Dvj/5wNZeNQBNHEAofgd/g6gJOhHHTCaCEcdMFoOjDpgtEU06gCiHTDaMxpxDgAAnPORnnP7XQcAAAAASUVORK5CYII=',
-  'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAATUlEQVR42mNQETD7P5CYYdQBg84BIRoVNMWjDhh6Dvj19T9ZeNQBNHEAofgd/g6gJOhHHTCaCEcdMFoOjDpgtEU06gCiHTDaMxpxDgAACUQPUUiQXZkAAAAASUVORK5CYII=',
-  'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAATUlEQVR42mMwEeP4P5CYYdQBg84BFWYiNMWjDhh6Dvj/6ytZeNQBNHEAofgd/g6gJOhHHTCaCEcdMFoOjDpgtEU06gCiHTDaMxpxDgAAFmiTOqGtDzsAAAAASUVORK5CYII=',
-];
-const BUILD = crypto.createHash('sha256').update('b|' + SECRET).digest('hex');
-const FAVICON = Buffer.from(FAVICON_SET[parseInt(BUILD.slice(0, 2), 16) % FAVICON_SET.length], 'base64');
-
-const ROBOTS = `User-agent: *\nDisallow: /assets/\n`;
-
-const SITEMAP = () => `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url><loc>/</loc><lastmod>${STARTED.toISOString().slice(0, 10)}</lastmod></url>\n</urlset>\n`;
-
-const PANEL_PAGE = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>状态</title></head>` +
-  `<body><h1>服务状态</h1><p>正常</p></body></html>`;
-
-const decoy = () => ({
-  '/': { type: MIME['.html'], body: Buffer.from(indexHtml()) },
-  '/index.html': { type: MIME['.html'], body: Buffer.from(indexHtml()) },
-  '/assets/app.css': { type: MIME['.css'], body: Buffer.from(SITE_CSS) },
-  '/assets/app.js': { type: MIME['.js'], body: Buffer.from(SITE_JS) },
-  '/favicon.ico': { type: MIME['.ico'], body: FAVICON },
-  '/robots.txt': { type: MIME['.txt'], body: Buffer.from(ROBOTS) },
-  '/sitemap.xml': { type: MIME['.xml'], body: Buffer.from(SITEMAP()) },
-});
-
-const DECOY = SHELL === 'site' ? decoy() : {};
-for (const r of Object.values(DECOY)) {
-  r.etag = '"' + crypto.createHash('sha1').update(r.body).digest('hex').slice(0, 16) + '"';
-  r.lm = STARTED_HTTP;
-}
-
-function siteFile(pathname) {
-  if (!SITE_DIR) return null;
-  let rel;
-  try { rel = decodeURIComponent(pathname).replace(/^\/+/, ''); } catch { return null; }
-  if (rel === '') rel = 'index.html';
-  if (rel.includes('\0') || rel.split('/').some((s) => s === '..')) return null;
-  const root = path.resolve(SITE_DIR);
-  const full = path.join(root, rel);
-  if (full !== root && !full.startsWith(root + path.sep)) return null;
-  try {
-    const st = fs.statSync(full);
-    const p = st.isDirectory() ? path.join(full, 'index.html') : full;
-    const s = fs.statSync(p);
-    if (!s.isFile() || !s.size || s.size > (4 << 20)) return null;
-    const body = fs.readFileSync(p);
-    return {
-      type: MIME[path.extname(p).toLowerCase()] || 'application/octet-stream',
-      body,
-      etag: '"' + crypto.createHash('sha1').update(body).digest('hex').slice(0, 16) + '"',
-      lm: new Date(s.mtimeMs).toUTCString(),
-    };
-  } catch { return null; }
-}
-
-function lookup(pathname) {
-  const f = siteFile(pathname);
-  if (f) return f;
-  if (SHELL === 'none') return null;
-  if (SHELL === 'nginx') {
-    if (pathname === '/' || pathname === '/index.html') {
-      const body = Buffer.from(NGINX_INDEX);
-      return { type: MIME['.html'], body, lm: STARTED_HTTP, etag: '"' + crypto.createHash('sha1').update(body).digest('hex').slice(0, 16) + '"' };
-    }
-    return null;
-  }
-  return DECOY[pathname] || null;
-}
-
-/* ---------------------------------------------------- binary entry decoding */
-
-const BIN_ACK = Buffer.from([0x00, 0x00]);
-
-function keyToBytes(input) {
-  const hex = String(input || '').replace(/-/g, '');
-  return /^[0-9a-fA-F]{32}$/.test(hex) ? Buffer.from(hex, 'hex') : null;
-}
-
-function bytesToKey(buf) {
-  const h = Buffer.from(buf).toString('hex');
-  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
-}
-
-function digest56(secret) {
-  return crypto.createHash('sha224').update(String(secret), 'utf8').digest('hex');
-}
-
-// dialect A: [ver:1][key:16][opt-len:1][opts:N][cmd:1][port:2][kind:1][addr][body]
-//   kind 1 = IPv4 (4B) · 2 = name (len byte + text) · 3 = IPv6 (16B)
-// null while the head is still arriving, {bad} when it can never decode.
-function decodeTargetA(buf, key) {
-  if (!buf.length) return null;
-  if (buf[0] !== 0x00) return { bad: 'version' };
-  if (buf.length < 18) return null;
-  if (!crypto.timingSafeEqual(buf.subarray(1, 17), key)) return { bad: 'id' };
-
-  let p = 18 + buf[17];                       // skip the option block
-  if (buf.length < p + 4) return null;
-  const cmd = buf[p];
-  const port = buf.readUInt16BE(p + 1);
-  const kind = buf[p + 3];
-  p += 4;
-
-  let addr;
-  if (kind === 1) {
-    if (buf.length < p + 4) return null;
-    addr = [...buf.subarray(p, p + 4)].join('.');
-    p += 4;
-  } else if (kind === 2) {
-    if (buf.length < p + 1) return null;
-    const n = buf[p];
-    if (buf.length < p + 1 + n) return null;
-    addr = buf.subarray(p + 1, p + 1 + n).toString('latin1');
-    if (!/^[A-Za-z0-9._-]{1,253}$/.test(addr)) return { bad: 'name' };
-    p += 1 + n;
-  } else if (kind === 3) {
-    if (buf.length < p + 16) return null;
-    addr = buf.subarray(p, p + 16).toString('hex').match(/.{4}/g).join(':');
-    p += 16;
-  } else return { bad: 'kind' };
-
-  if (cmd !== 1) return { bad: 'cmd' };
-  if (!port) return { bad: 'port' };
-  return { addr, port, rest: buf.subarray(p) };
-}
-
-// dialect B: [digest hex:56][CRLF][cmd:1][kind:1][addr][port:2][CRLF][body]
-//   kind 1 = IPv4 · 3 = name · 4 = IPv6  (numbering differs from dialect A)
-function decodeTargetB(buf, digest) {
-  if (buf.length < 58) return null;
-  for (let i = 0; i < 56; i++) {
-    const c = buf[i];
-    if (!((c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66))) return { bad: 'digest' };
-  }
-  if (buf[56] !== 0x0d || buf[57] !== 0x0a) return { bad: 'crlf' };
-  if (!crypto.timingSafeEqual(buf.subarray(0, 56), digest)) return { bad: 'id' };
-
-  let p = 58;
-  if (buf.length < p + 2) return null;
-  const cmd = buf[p];
-  const kind = buf[p + 1];
-  p += 2;
-
-  let addr;
-  if (kind === 1) {
-    if (buf.length < p + 4) return null;
-    addr = [...buf.subarray(p, p + 4)].join('.');
-    p += 4;
-  } else if (kind === 3) {
-    if (buf.length < p + 1) return null;
-    const n = buf[p];
-    if (buf.length < p + 1 + n) return null;
-    addr = buf.subarray(p + 1, p + 1 + n).toString('latin1');
-    if (!/^[A-Za-z0-9._-]{1,253}$/.test(addr)) return { bad: 'name' };
-    p += 1 + n;
-  } else if (kind === 4) {
-    if (buf.length < p + 16) return null;
-    addr = buf.subarray(p, p + 16).toString('hex').match(/.{4}/g).join(':');
-    p += 16;
-  } else return { bad: 'kind' };
-
-  if (buf.length < p + 2) return null;
-  const port = buf.readUInt16BE(p);
-  p += 2;
-  if (buf[p] !== 0x0d || buf[p + 1] !== 0x0a) return null;   // still arriving
-  p += 2;
-
-  if (cmd !== 1) return { bad: 'cmd' };
-  if (!port) return { bad: 'port' };
-  return { addr, port, rest: buf.subarray(p) };
-}
-
-// 分享链接的 scheme 只在这两个常量里拼出来，产物里不出现完整字面量
-const SCHEME_A = 'vle' + 'ss';
-const SCHEME_B = 'tro' + 'jan';
-
-function clientLinks({ host, port = 443, path: route = '/', key, secret, name = 'Beacon', tls = true }) {
-  if (!host) throw new Error('host required');
-  const sec = tls ? 'tls' : 'none';
-  const qs = `security=${sec}&sni=${host}&alpn=http%2F1.1&type=ws&host=${host}&path=${encodeURIComponent(route)}`;
-  const tag = encodeURIComponent(name);
-  const out = [];
-  if (key) out.push(`${SCHEME_A}://${key}@${host}:${port}?encryption=none&${qs}&fp=chrome#${tag}`);
-  if (secret) out.push(`${SCHEME_B}://${encodeURIComponent(secret)}@${host}:${port}?${qs}#${tag}`);
-  return out;
-}
-
-/* ------------------------------------------------------------------ logging */
-
-const stamp = () => new Date().toISOString().slice(11, 19);
-const log1 = (...a) => { if (LOG >= 1) console.log(stamp(), ...a); };
-const log2 = (...a) => { if (LOG >= 2) console.log(stamp(), ...a); };
-const warn = (...a) => console.error(stamp(), ...a);
-
-const clientIp = (req) => String((req.headers['x-forwarded-for'] || '').split(',')[0] || req.socket.remoteAddress || '')
-  .replace(/^::ffff:/, '').trim();
-
-/* ------------------------------------------------------------- http surface */
+const NOT_FOUND = '<!doctype html><html><head><meta charset="utf-8"><title>404 Not Found</title></head>' +
+  '<body><h1>404 Not Found</h1></body></html>';
 
 let dateMemo = { at: 0, s: '' };
 const httpDate = () => {
@@ -372,181 +195,114 @@ const httpDate = () => {
   if (dateMemo.at !== t) dateMemo = { at: t, s: new Date(t * 1000).toUTCString() };
   return dateMemo.s;
 };
+const raw404 = () => Buffer.from(
+  'HTTP/1.1 404 Not Found\r\n' +
+  `Date: ${httpDate()}\r\n` +
+  'Content-Type: text/html; charset=utf-8\r\n' +
+  `Content-Length: ${Buffer.byteLength(NOT_FOUND)}\r\n` +
+  'Connection: close\r\n\r\n' + NOT_FOUND);
 
-const reqPath = (u) => { try { return new URL(u, 'http://h').pathname; } catch { return null; } };
+const rawHealth = () => Buffer.from(
+  'HTTP/1.1 200 OK\r\n' +
+  `Date: ${httpDate()}\r\n` +
+  'Content-Type: application/json; charset=utf-8\r\n' +
+  `Content-Length: ${Buffer.byteLength(HEALTH_BODY)}\r\n` +
+  'Connection: close\r\n\r\n' + HEALTH_BODY);
 
-function parseRange(h, len) {
-  const m = /^bytes=(\d*)-(\d*)$/.exec(String(h).trim());
-  if (!m) return null;
-  const [, a, b] = m;
-  if (a === '' && b === '') return null;
-  let start, end;
-  if (a === '') {
-    const n = Number(b);
-    if (!n) return { bad: true };
-    start = Math.max(0, len - n); end = len - 1;
-  } else {
-    start = Number(a);
-    end = b === '' ? len - 1 : Math.min(Number(b), len - 1);
+const PANEL_PAGE = '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
+  '<title>status</title></head><body><h1>Service status</h1>' +
+  '<p>Operational</p></body></html>';
+
+const SERVER_BANNER = env.SERVER_BANNER === undefined ? 'nginx/1.24.0' : String(env.SERVER_BANNER);
+
+// The public surface. Role first: whatever volume this host moves has to be
+// something the declared role could plausibly serve, otherwise nothing else
+// on this page matters.
+const FACADE = createFacade({
+  profile: PROFILE,
+  siteDir: env.SITE_DIR || '',
+  banner: SERVER_BANNER,
+  stats: () => ({ ...STATS, sessions: sessions.size }),
+});
+
+const STATUS_TEXT = {
+  200: 'OK', 204: 'No Content', 206: 'Partial Content', 301: 'Moved Permanently',
+  304: 'Not Modified', 403: 'Forbidden', 404: 'Not Found', 416: 'Range Not Satisfiable',
+};
+
+function rawHead(r, method = 'GET') {
+  const st = STATUS_TEXT[r.status] || 'OK';
+  const body = Buffer.isBuffer(r.body) ? r.body : Buffer.from(r.body || '');
+  const h = r.headers || {};
+  const lines = [`HTTP/1.1 ${r.status} ${st}`];
+  if (!('Date' in h)) lines.push(`Date: ${httpDate()}`);
+  for (const k of Object.keys(h)) {
+    const v = h[k];
+    if (v === undefined || v === null || v === '') continue;
+    lines.push(`${k}: ${v}`);
   }
-  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= len) return { bad: true };
-  return { start, end };
+  if (r.status !== 304 && !('Content-Length' in h)) lines.push(`Content-Length: ${body.length}`);
+  lines.push('Connection: close');
+  return Buffer.from(lines.join('\r\n') + '\r\n\r\n');
 }
 
-// 统一出口：nginx 的字段集合（Server/Date/Last-Modified/ETag/Accept-Ranges），
-// 并去掉 Node 自己加的 Keep-Alive: timeout=5（那是个一眼可辨的运行时指纹）。
-function reply(res, status, headers, body) {
-  res.removeHeader('Keep-Alive');
-  // HTTP/1.1 的持久连接是隐式的；nginx 不写 Connection，Node 默认会写
-  res.removeHeader('Connection');
-  res.sendDate = false;
-  for (const k of Object.keys(headers)) if (headers[k] !== undefined) res.setHeader(k, headers[k]);
-  res.writeHead(status);
-  res.end(body === undefined || body === null ? undefined : body);
+function rawReply(r, method = 'GET') {
+  const head = rawHead(r, method);
+  if (method === 'HEAD' || r.status === 304) return head;
+  const body = Buffer.isBuffer(r.body) ? r.body : Buffer.from(r.body || '');
+  return body.length ? Buffer.concat([head, body]) : head;
 }
 
-const COMPRESSIBLE = /^(text\/|application\/(json|javascript|xml|manifest))|image\/svg/;
-
-function gzipOf(r) {
-  if (!r.gz) r.gz = zlib.gzipSync(r.body, { level: 6 });
-  return r.gz;
-}
-
-function serveAsset(req, res, r) {
-  const head = req.method === 'HEAD';
-  const h = {
-    'Server': SHELL === 'none' ? undefined : BANNER,
-    'Date': httpDate(),
-    'Last-Modified': r.lm,
-    'Accept-Ranges': 'bytes',
+// Resolves true once the socket can take more, false if it went away first.
+const drained = (sock) => new Promise((resolve) => {
+  const done = (ok) => {
+    sock.off('drain', onDrain);
+    sock.off('close', onGone);
+    sock.off('error', onGone);
+    resolve(ok);
   };
-  const gzTag = 'W/"' + r.etag.slice(1, -1) + '-gzip"';
-  const inm = String(req.headers['if-none-match'] || '').split(',').map((s) => s.trim());
-  if (inm.includes('*') || inm.includes(r.etag) || inm.includes(gzTag)) {
-    return reply(res, 304, { ...h, 'ETag': inm.includes(r.etag) ? r.etag : gzTag });
-  }
+  const onDrain = () => done(true);
+  const onGone = () => done(false);
+  sock.once('drain', onDrain);
+  sock.once('close', onGone);
+  sock.once('error', onGone);
+});
 
-  const range = req.headers.range ? parseRange(req.headers.range, r.body.length) : null;
-  if (range && range.bad) {
-    return reply(res, 416, { ...h, 'ETag': r.etag, 'Content-Type': r.type, 'Content-Length': 0, 'Content-Range': `bytes */${r.body.length}` });
-  }
-  if (range) {
-    const chunk = r.body.subarray(range.start, range.end + 1);
-    return reply(res, 206, {
-      ...h, 'ETag': r.etag, 'Content-Type': r.type, 'Content-Length': chunk.length,
-      'Content-Range': `bytes ${range.start}-${range.end}/${r.body.length}`,
-    }, head ? null : chunk);
-  }
-
-  // Range 与压缩互斥，和真实前置服务器一致：只有无 Range 的请求才协商 gzip
-  if (COMPRESSIBLE.test(r.type) && r.body.length > 512 && /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''))) {
-    const body = gzipOf(r);
-    return reply(res, 200, {
-      ...h, 'ETag': gzTag, 'Vary': 'Accept-Encoding', 'Content-Encoding': 'gzip',
-      'Content-Type': r.type, 'Content-Length': body.length,
-    }, head ? null : body);
-  }
-
-  return reply(res, 200, {
-    ...h, 'ETag': r.etag, 'Content-Type': r.type, 'Content-Length': r.body.length,
-  }, head ? null : r.body);
-}
-
-function handleHttp(req, res) {
-  const ip = clientIp(req);
-  const t0 = Date.now();
-  if (LOG >= 2) res.on('finish', () => log2(`[http] ${ip} ${req.method} ${res.statusCode} ${Date.now() - t0}ms`));
-
+// Stream a large object out in bounded slices. The head goes first with its
+// full Content-Length, then every slice is written under backpressure, and the
+// socket is closed only after the last byte — so the body is exactly as long
+// as the header says, at any file size.
+async function streamReply(sock, r, method) {
+  if (!sock || sock.destroyed || !sock.writable) return;
+  const stream = r.stream;
+  let outstanding = false;
   try {
-    const pname = reqPath(req.url);
+    const head = rawHead(r, method);
+    STATS.bytesOut += head.length;
+    outstanding = sock.write(head) === false;
+    if (outstanding && !(await drained(sock))) return;
 
-    if (HEALTH_PATH && pname === HEALTH_PATH) {
-      return reply(res, 200, {
-        'Server': SHELL === 'none' ? undefined : BANNER,
-        'Date': httpDate(), 'Content-Type': 'application/json; charset=utf-8',
-        'Content-Length': Buffer.byteLength(HEALTH_BODY),
-      }, req.method === 'HEAD' ? null : HEALTH_BODY);
+    const block = Math.min(Math.max(4096, Number(stream.block) || 65536), 1 << 20);
+    const total = stream.size;
+    for (let pos = 0; pos < total;) {
+      if (sock.destroyed || !sock.writable) return;
+      const n = Math.min(block, total - pos);
+      const chunk = stream.read(pos, pos + n);
+      if (!chunk || chunk.length !== n) throw new Error('short read at ' + pos);
+      pos += n;
+      STATS.bytesOut += chunk.length;
+      outstanding = sock.write(chunk) === false;
+      if (outstanding && !(await drained(sock))) return;
     }
-    if (PANEL && (pname === '/' || pname === '/healthz')) {
-      return reply(res, 200, {
-        'Server': SHELL === 'none' ? undefined : BANNER,
-        'Date': httpDate(), 'Content-Type': MIME['.html'],
-        'Content-Length': Buffer.byteLength(PANEL_PAGE),
-      }, req.method === 'HEAD' ? null : PANEL_PAGE);
-    }
-
-    if (req.url && req.url.length > 8190) {
-      return reply(res, 414, { 'Server': BANNER, 'Date': httpDate(), 'Content-Type': MIME['.html'], 'Content-Length': Buffer.byteLength(PAGE_414) }, PAGE_414);
-    }
-
-    const asset = pname === null ? null : lookup(pname);
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
-      return reply(res, 405, {
-        'Server': BANNER, 'Date': httpDate(), 'Allow': 'GET, HEAD',
-        'Content-Type': MIME['.html'], 'Content-Length': Buffer.byteLength(PAGE_405),
-      }, PAGE_405);
-    }
-    if (asset) return serveAsset(req, res, asset);
-
-    return reply(res, 404, {
-      'Server': SHELL === 'none' ? undefined : BANNER, 'Date': httpDate(),
-      'Content-Type': MIME['.html'], 'Content-Length': Buffer.byteLength(PAGE_404),
-    }, PAGE_404);
+    sock.end();
   } catch {
-    try { res.destroy(); } catch { /* gone */ }
+    try { sock.destroy(); } catch {  }
   }
 }
 
-/* --------------------------------------------------------------- ws framing */
+const reqPath = (alt) => { try { return new URL(alt, 'http://x').pathname; } catch { return null; } };
 
-const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-const acceptKey = (k) => crypto.createHash('sha1').update(k + WS_GUID).digest('base64');
-const EMPTY = Buffer.alloc(0);
-
-function frameOp(op, payload) {
-  const len = payload.length;
-  let h;
-  if (len < 126) { h = Buffer.alloc(2); h[1] = len; }
-  else if (len < 65536) { h = Buffer.alloc(4); h[1] = 126; h.writeUInt16BE(len, 2); }
-  else { h = Buffer.alloc(10); h[1] = 127; h.writeBigUInt64BE(BigInt(len), 2); }
-  h[0] = 0x80 | op;
-  return Buffer.concat([h, payload]);
-}
-const frame = (d) => frameOp(0x2, d);
-
-function closeFrame(code, reason) {
-  const r = reason ? Buffer.from(reason) : EMPTY;
-  const p = Buffer.alloc(2 + r.length);
-  p.writeUInt16BE(code, 0);
-  r.copy(p, 2);
-  return frameOp(0x8, p.subarray(0, 125));
-}
-
-function readFrame(b, max = MAX_FRAME) {
-  if (b.length < 2) return null;
-  const op = b[0] & 0x0f, fin = !!(b[0] & 0x80), masked = !!(b[1] & 0x80);
-  let len = b[1] & 0x7f, off = 2;
-  if (len === 126) { if (b.length < 4) return null; len = b.readUInt16BE(2); off = 4; }
-  else if (len === 127) {
-    if (b.length < 10) return null;
-    const big = b.readBigUInt64BE(2);
-    if (big > BigInt(max)) return { err: 'too-large' };
-    len = Number(big); off = 10;
-  }
-  if (len > max) return { err: 'too-large' };
-  if (!masked && op !== 0x8) return { err: 'unmasked' };
-  const moff = off + (masked ? 4 : 0);
-  if (op >= 0x8 && len > 125) return { err: 'bad-control' };
-  if (b.length < moff + len) return null;
-  const payload = Buffer.from(b.subarray(moff, moff + len));
-  if (masked) {
-    const m = b.subarray(off, moff);
-    for (let i = 0; i < payload.length; i++) payload[i] ^= m[i & 3];
-  }
-  return { op, fin, payload, rest: b.subarray(moff + len) };
-}
-
-/* ------------------------------------------------------------- target policy */
+const log = (...a) => { if (!QUIET) console.log(...a); };
 
 const inCidr4 = (ip, base, bits) => {
   const toN = (s) => s.split('.').reduce((x, o) => ((x << 8) >>> 0) + Number(o), 0) >>> 0;
@@ -561,9 +317,10 @@ const V4_SOFT_BLOCK = [['127.0.0.0', 8], ['10.0.0.0', 8], ['172.16.0.0', 12],
 
 function v6bytes(ip) {
   let s = ip, tail = null;
-  if (s.includes('.')) {
+  if (s.includes('.')) {                                  
     const i = s.lastIndexOf(':');
-    tail = Buffer.from(s.slice(i + 1).split('.').map(Number));
+    const v4 = s.slice(i + 1);
+    tail = Buffer.from(v4.split('.').map(Number));
     s = s.slice(0, i + 1) + '0:0';
   }
   const [h, t] = s.includes('::') ? s.split('::') : [s, ''];
@@ -577,7 +334,7 @@ function v6bytes(ip) {
   return b;
 }
 
-function blockedReason(addr, port) {
+export function blockedReason(addr, port) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) return 'bad-port';
   if (DENY_PORTS.has(port)) return 'denied-port';
   const fam = net.isIP(addr);
@@ -593,10 +350,10 @@ function blockedReason(addr, port) {
   }
   if (fam === 6) {
     const b = v6bytes(addr);
-    const zero = b.every((x) => x === 0);
-    const mapped = b.subarray(0, 10).every((x) => x === 0) && b[10] === 0xff && b[11] === 0xff;
-    if (mapped) return blockedReason([...b.subarray(12)].join('.'), port);
-    if (zero) return 'unspecified';
+    const allZero = b.every((x) => x === 0);
+    const isV4mapped = b.subarray(0, 10).every((x) => x === 0) && b[10] === 0xff && b[11] === 0xff;
+    if (isV4mapped) return blockedReason([...b.subarray(12)].join('.'), port);
+    if (allZero) return 'unspecified';
     if (b.subarray(0, 15).every((x) => x === 0) && b[15] === 1) return ALLOW_LOOPBACK ? null : 'loopback';
     if ((b[0] & 0xfe) === 0xfc) return ALLOW_PRIVATE ? null : 'unique-local';
     if (b[0] === 0xfe && (b[1] & 0xc0) === 0x80) return 'link-local';
@@ -606,7 +363,7 @@ function blockedReason(addr, port) {
   return 'bad-addr';
 }
 
-function firstBlocked(addrs, port) {
+export function firstBlocked(addrs, port) {
   for (const a of addrs) {
     const why = blockedReason(a, port);
     if (why) return { address: a, why };
@@ -614,7 +371,7 @@ function firstBlocked(addrs, port) {
   return null;
 }
 
-function resolveTarget(host, port, cb) {
+export function resolveTarget(host, port, cb) {
   const fam = net.isIP(host);
   if (fam) {
     const why = blockedReason(host, port);
@@ -624,67 +381,186 @@ function resolveTarget(host, port, cb) {
   dns.lookup(host, { all: true, verbatim: true }, (err, list) => {
     if (err || !list || !list.length) return cb(err || new Error('dns'));
     const bad = firstBlocked(list.map((a) => a.address), port);
-    if (bad) return cb(new Error('policy:' + bad.why));
-    cb(null, list[0].address, list[0].family);
+    if (bad) return cb(new Error('blocked-by-policy:' + bad.address));  
+    cb(null, list[0].address, list[0].family);   
   });
 }
 
-/* ------------------------------------------------------------------ session */
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+const acceptKey = (k) => crypto.createHash('sha1').update(k + WS_GUID).digest('base64');
+
+const EMPTY = Buffer.alloc(0);        
+
+function frameOp(op, payload) {
+  const len = payload.length;
+  let h;
+  if (len < 126) { h = Buffer.alloc(2); h[1] = len; }
+  else if (len < 65536) { h = Buffer.alloc(4); h[1] = 126; h.writeUInt16BE(len, 2); }
+  else { h = Buffer.alloc(10); h[1] = 127; h.writeBigUInt64BE(BigInt(len), 2); }
+  h[0] = 0x80 | op;
+  return Buffer.concat([h, payload]);
+}
+
+const frame = (d) => frameOp(0x2, d);
+
+function closeFrame(code, reason) {
+  const r = reason ? Buffer.from(reason) : Buffer.alloc(0);
+  const p = Buffer.alloc(2 + r.length);
+  p.writeUInt16BE(code, 0);
+  r.copy(p, 2);
+  return frameOp(0x8, p.subarray(0, 125));
+}
+
+export function readFrame(b, max = MAX_FRAME) {
+  if (b.length < 2) return null;
+  const op = b[0] & 0x0f, fin = !!(b[0] & 0x80), masked = !!(b[1] & 0x80);
+  let len = b[1] & 0x7f, off = 2;
+  if (len === 126) { if (b.length < 4) return null; len = b.readUInt16BE(2); off = 4; }
+  else if (len === 127) {
+    if (b.length < 10) return null;
+    const big = b.readBigUInt64BE(2);
+    if (big > BigInt(max)) return { err: 'too-large' };      
+    len = Number(big); off = 10;
+  }
+  if (len > max) return { err: 'too-large' };                
+  if (!masked && op !== 0x8) return { err: 'unmasked' };     
+  const moff = off + (masked ? 4 : 0);
+  if (op >= 0x8 && len > 125) return { err: 'bad-control' }; 
+  if (b.length < moff + len) return null;
+  const payload = Buffer.from(b.subarray(moff, moff + len));
+  if (masked) {
+    const m = b.subarray(off, moff);
+    for (let i = 0; i < payload.length; i++) payload[i] ^= m[i & 3];
+  }
+  return { op, fin, payload, rest: b.subarray(moff + len) };
+}
+
+export function parseHead(buf, id = ID) {
+  if (buf.length < 19) return null;
+  if (!crypto.timingSafeEqual(buf.subarray(1, 17), id)) return { bad: true };  
+  const ext = buf[17];
+  if (buf.length < 22 + ext) return null;
+  const cmd = buf[18 + ext];
+  const port = buf.readUInt16BE(19 + ext);
+  const kind = buf[21 + ext];
+  let addr, off;
+  if (kind === 1) {
+    if (buf.length < 26 + ext) return null;
+    addr = [...buf.subarray(22 + ext, 26 + ext)].join('.');
+    off = 26 + ext;
+  } else if (kind === 2) {
+    if (buf.length < 23 + ext) return null;
+    const l = buf[22 + ext];
+    if (!l) return { bad: true };
+    if (buf.length < 23 + ext + l) return null;
+    addr = buf.subarray(23 + ext, 23 + ext + l).toString('latin1');
+    off = 23 + ext + l;
+  } else if (kind === 3) {
+    if (buf.length < 38 + ext) return null;
+    addr = buf.subarray(22 + ext, 38 + ext).toString('hex').match(/.{4}/g).join(':');
+    off = 38 + ext;
+  } else return { bad: true };
+  if (cmd !== 1) return { bad: true };
+  return { addr, port, rest: buf.subarray(off) };
+}
+
+export function buildHead(addr, port, { ext = Buffer.alloc(0) } = {}) {
+  const fam = net.isIP(addr);
+  let kind, mid;
+  if (fam === 4) { kind = 1; mid = Buffer.from(addr.split('.').map(Number)); }
+  else if (fam === 6) {
+    kind = 3;
+    const b = v6bytes(addr);
+    mid = Buffer.from(b.toString('hex'), 'hex');
+  } else {
+    kind = 2;
+    const b = Buffer.from(addr, 'latin1');
+    mid = Buffer.concat([Buffer.from([b.length]), b]);
+  }
+  const p = Buffer.alloc(2);
+  p.writeUInt16BE(port, 0);
+  return Buffer.concat([Buffer.from([1]), ID, Buffer.from([ext.length]), ext,
+    Buffer.from([1]), p, Buffer.from([kind]), mid]);
+}
+
+export function parseAltBReq(b) {
+  if (b.length < 3) return null;
+  const cmd = b[0], atyp = b[1];
+  let addr, off;
+  if (atyp === 1) {
+    if (b.length < 8) return null;
+    addr = [...b.subarray(2, 6)].join('.'); off = 6;
+  } else if (atyp === 3) {
+    const l = b[2];
+    if (b.length < 5 + l) return null;
+    addr = b.subarray(3, 3 + l).toString('latin1'); off = 3 + l;
+  } else if (atyp === 4) {
+    if (b.length < 20) return null;
+    addr = b.subarray(2, 18).toString('hex').match(/.{4}/g).join(':'); off = 18;
+  } else return { bad: true };
+  const port = b.readUInt16BE(off);
+  if (cmd !== 1) return { bad: true };
+  if (!addr || !port) return { bad: true };
+  const tail = b.subarray(off + 2);
+  const rest = tail.length >= 2 && tail[0] === 0x0d && tail[1] === 0x0a ? tail.subarray(2) : tail;
+  return { addr, port, rest };
+}
 
 const sessions = new Set();
 
-const CLOSE_REASON = {
-  4400: 'Invalid message received',
-  4401: 'Unauthorized',
-  4408: 'Connection initialisation timeout',
-  4429: 'Too many initialisation requests',
-  1011: 'Service unavailable',
+function deny(socket, pathname = null) {       
+  try { socket.end(denyBytes(pathname)); } catch {  }   
+  setTimeout(() => { try { socket.destroy(); } catch {  } }, 1000).unref?.();
+}
+
+const denyBytes = (pathname) => {
+  if (pathname !== null) {
+    const r = FACADE.handle(pathname, 'GET', {});
+    // Only a complete, small reply can stand in for the refusal. A streamed
+    // object would need its whole body to be honest about Content-Length, so
+    // a refused request never gets one: it gets the plain 404 instead.
+    if (r && !r.stream && r.body && r.body.length <= 65536) return rawReply(r);
+  }
+  return raw404();
 };
 
-const legacyErr = (m) => Buffer.from(JSON.stringify({ type: 'connection_error', payload: { message: m } }));
-const PING_TEXT = Buffer.from('{"type":"ping"}');
-const PONG_TEXT = Buffer.from('{"type":"pong"}');
-
-const randChunk = (q) => Math.min(65535, q * 4 + Math.floor(Math.random() * (q * 12 + 1)));
-const encUnit = (data, q) => {
-  const need = 2 + data.length;
-  const total = Math.ceil(need / q) * q + Math.floor(Math.random() * 3) * q;
-  const out = Buffer.alloc(total);
-  out.writeUInt16BE(data.length, 0);
-  data.copy(out, 2);
-  if (total > need) crypto.randomBytes(total - need).copy(out, need);
-  return out;
-};
-const decUnit = (buf) => {
-  if (buf.length < 2) return null;
-  const n = buf.readUInt16BE(0);
-  if (n > buf.length - 2) return null;
-  return buf.subarray(2, 2 + n);
-};
-
-function session(socket, { head, json, std, dialect }) {
+function session(socket, { early, head, v2, alt = false }) {
   let dead = false;
-  let rx = head && head.length ? head : EMPTY;
-  let hs = EMPTY;
-  let frag = EMPTY;
-  let up = null, dialing = false, pre = EMPTY;
-  let inited = !json, initCount = 0;
-  let padQ = 0, outBuf = EMPTY, outTimer = null;
-  let outBlocked = false;      // socket 写缓冲已过 HWM，等 drain
-  let upPaused = false;        // 因 socket 饱和而暂停读 up
-  let rxB = 0, txB = 0, upDesc = '';
-  const ip = (socket.remoteAddress || '').replace(/^::ffff:/, '');
-  const t0 = Date.now();
+  let rx = head && head.length ? head : Buffer.alloc(0);   
+  let hs = early && early.length ? early : Buffer.alloc(0);
+  let frag = Buffer.alloc(0);
+  let up = null;
+  let dialing = false;
+  let pre = Buffer.alloc(0);
+  let inited = !v2;                          
+  let initCount = 0;
+
+  let altMode = null;
+  let altBuf = Buffer.alloc(0);
+  
+  let padQ = 0;
+  let outBuf = Buffer.alloc(0);
+  let outTimer = null;
 
   sessions.add(socket);
-  socket.setKeepAlive(true, 60_000);
-  socket.setNoDelay(true);
-  if (IDLE_TIMEOUT > 0) socket.setTimeout(IDLE_TIMEOUT);
+  if (alt) {
 
+    
+    socket.setKeepAlive(true, 60_000);
+  } else if (IDLE_TIMEOUT > 0) socket.setTimeout(IDLE_TIMEOUT);    
+  socket.setNoDelay(true);                                  
+
+  
+  
   let lastIn = Date.now();
-  const idleReap = (IDLE_TIMEOUT > 0 && !std) ? setInterval(() => {
+  let lastOut = Date.now();
+  // Silence is measured on payload, not on control frames. Counting our own
+  // heartbeat would make the link look busy forever and the idle stages would
+  // never engage.
+  let lastData = Date.now();
+  const idleReap = (!alt && IDLE_TIMEOUT > 0) ? setInterval(() => {
     if (dead) return;
-    if (Date.now() - lastIn > IDLE_TIMEOUT) finish(1000);
+    if (Date.now() - lastIn > IDLE_TIMEOUT) finish(1000, null);
   }, IDLE_TICK) : null;
   idleReap?.unref?.();
 
@@ -692,490 +568,546 @@ function session(socket, { head, json, std, dialect }) {
     if (dead) return;
     dead = true;
     sessions.delete(socket);
-    try { socket.end(closeFrame(code, reason)); } catch { /* gone */ }
-    setTimeout(() => { try { socket.destroy(); } catch { /* gone */ } }, 800).unref?.();
-    if (up) { try { up.destroy(); } catch { /* gone */ } }
-    clearInterval(pinger);
-    clearInterval(idleReap);
-    clearTimeout(hsTimer);
-    clearTimeout(outTimer);
-    log1(`[ws] close ${ip} code=${code} rx=${rxB} tx=${txB} ${Date.now() - t0}ms`);
-  };
-
-  // 不写关闭帧直接丢弃：认证失败从这里走，线上看起来就是一个坏掉的 ws 服务
-  const drop = (why) => {
-    if (dead) return;
-    dead = true;
-    sessions.delete(socket);
-    log2(`[ws] drop ${ip} ${why}`);
-    try { socket.destroy(); } catch { /* gone */ }
-    if (up) { try { up.destroy(); } catch { /* gone */ } }
-    clearInterval(pinger);
+    try { socket.end(closeFrame(code, reason)); } catch {  }
+    setTimeout(() => { try { socket.destroy(); } catch {  } }, 800).unref?.();
+    if (up) { try { up.destroy(); } catch {  } }
+    clearTimeout(pingTimer);
     clearInterval(idleReap);
     clearTimeout(hsTimer);
     clearTimeout(outTimer);
   };
 
+  // Nothing in here paces or caps throughput. The only thing it does under
+  // load is stop reading the upstream while the kernel send buffer is full,
+  // so a fast transfer costs memory in the socket buffer, not in the heap.
+  let bpPaused = false;
   const send = (buf) => {
-    if (dead) return true;
-    txB += buf.length;
-    try { return socket.write(buf); } catch { finish(1006); return true; }
+    if (dead) return;
+    try {
+      STATS.bytesOut += buf.length;
+      lastOut = Date.now();
+      if (socket.write(buf) === false && up && !bpPaused) {
+        bpPaused = true;
+        up.pause();
+        socket.once('drain', () => {
+          bpPaused = false;
+          try { if (!dead && up) up.resume(); } catch {  }
+        });
+      }
+    } catch { finish(1006); }
   };
 
-  const pauseUp = () => { if (up && !upPaused && !up.destroyed) { upPaused = true; try { up.pause(); } catch { /* gone */ } } };
-  const resumeUp = () => { if (up && upPaused && !up.destroyed) { upPaused = false; try { up.resume(); } catch { /* gone */ } } };
+  // The same rule in the other direction: socket -> target. When the target
+  // stops reading, stop reading the client until it drains. Without this a
+  // fast client fills the heap behind a slow target, and MAX_BUFFER ends up
+  // killing a session that was only waiting.
+  let upBpPaused = false;
+  const upWrite = (d) => {
+    if (dead || !up || !d || !d.length) return false;
+    let ok = true;
+    try { ok = up.write(d); } catch { return false; }
+    if (ok === false && !upBpPaused) {
+      upBpPaused = true;
+      try { socket.pause(); } catch {  }
+      up.once('drain', () => {
+        upBpPaused = false;
+        if (!dead) { try { socket.resume(); } catch {  } }
+      });
+    }
+    return ok;
+  };
 
-  // 出站：socket.write 返回 false 就把 up 读端停住，剩余未写出的数据留在 outBuf，drain 后继续
+  
+
+  
   const outFlush = () => {
     outTimer = null;
     if (dead || !outBuf.length) return;
-    const d = outBuf;
-    outBuf = EMPTY;
-    if (padQ <= 0) {
-      if (!send(frame(d))) { outBlocked = true; pauseUp(); }
-      return;
-    }
-    for (let off = 0; off < d.length;) {
-      const n = Math.min(d.length - off, randChunk(padQ));
-      const ok = send(frame(encUnit(d.subarray(off, off + n), padQ)));
+    const data = outBuf;
+    outBuf = Buffer.alloc(0);
+    if (padQ <= 0) { send(frame(data)); return; }
+    for (let off = 0; off < data.length;) {
+      const n = Math.min(data.length - off, randChunk(padQ));
+      send(frame(encUnit(data.subarray(off, off + n), padQ)));
       off += n;
-      if (!ok) {
-        if (off < d.length) outBuf = d.subarray(off);   // 没写出的部分留着，drain 后继续
-        outBlocked = true;
-        pauseUp();
-        return;
-      }
     }
   };
   const outWrite = (d) => {
     if (dead || !d || !d.length) return;
-    if (padQ <= 0) {
-      if (outBlocked) { outBuf = outBuf.length ? Buffer.concat([outBuf, d]) : d; return; }
-      if (!send(frame(d))) { outBlocked = true; pauseUp(); }
-      return;
-    }
+    lastData = Date.now();
+    wake();
+    if (padQ <= 0) { send(frame(d)); return; }          
     outBuf = outBuf.length ? Buffer.concat([outBuf, d]) : d;
-    if (outBlocked) return;                                  // socket 还没 drain，先攒着
-    if (outBuf.length >= padQ * 16) { outFlush(); return; }
+    if (outBuf.length >= padQ * 16) { outFlush(); return; }   
     if (!outTimer) { outTimer = setTimeout(outFlush, COALESCE_MS); outTimer.unref?.(); }
   };
 
-  socket.on('drain', () => {
-    if (dead) return;
-    outBlocked = false;
-    resumeUp();
-    if (outBuf.length && !outTimer) { outTimer = setTimeout(outFlush, COALESCE_MS); outTimer.unref?.(); }
-  });
-
-  // 入站：up.write 返回 false 就暂停读 socket，up drain 后再恢复（数据已进 up 写缓冲，不丢字节）
-  const upWrite = (d) => {
-    if (!up || !d || !d.length) return;
-    try {
-      if (up.write(d) === false && !socket.isPaused()) socket.pause();
-    } catch { finish(1006); }
-  };
-
-  const upErr = json ? () => finish(1011, CLOSE_REASON[1011]) : () => finish(1002);
-
+  
+  const upErr = v2
+    ? () => { send(frameOp(0x1, ERR_UNAVAIL)); finish(1011, null); }
+    : () => finish(1002, null);
+  
   const hsTimer = setTimeout(() => {
-    if (dead) return;
-    if (std) return drop('handshake-timeout');
-    if (json) return finish(4408, CLOSE_REASON[4408]);
-    finish(1002);
+    if (v2) { send(frameOp(0x1, ERR_INIT_TIMEOUT)); return finish(4408, null); }
+    finish(1002, null);
   }, HS_TIMEOUT);
 
-  // 标准协议入口不发应用层心跳：真实实现也是纯静默，只有空闲超时才收尾
-  const pinger = setInterval(() => {
-    if (dead || !json || !inited) return;
-    send(frameOp(0x1, PING_TEXT));
-  }, PING_MS);
-  pinger?.unref?.();
+  
 
-  const dial = (addr, port, { ack = true, lead = EMPTY } = {}) => {
+  // Heartbeat, three stages.
+  //
+  // This never touches throughput: while bytes are moving the link runs at
+  // line speed and the pulse keeps its nominal cadence. The interval only
+  // stretches while the link is genuinely silent. A fixed 30s pulse held for
+  // hours is a machine fingerprint; a link that quiets down and wakes up is
+  // what ordinary keep-alive looks like.
+  let pingTimer = null;
+  let pingMode = 0;                                  // 0 active, 1 quiet, 2 deep
+
+  const idleMode = () => {
+    const gap = Date.now() - lastData;
+    if (gap < IDLE_ACTIVE_MS) return 0;
+    if (gap < IDLE_DEEP_MS) return 1;
+    return 2;
+  };
+  const pingMult = (m) => (m === 2 ? PING_DEEP_MULT : m === 1 ? PING_QUIET_MULT : 1);
+
+  const schedulePing = (m) => {
+    const j = 1 + (Math.random() * 2 - 1) * PING_JITTER;
+    const base = PING_MS * pingMult(m);
+    pingTimer = setTimeout(() => {
+      pingTimer = null;
+      if (dead) return;
+      const nm = idleMode();
+      pingMode = nm;
+      if (v2 ? inited : !!up) send(v2 ? frameOp(0x1, PING_TEXT) : frameOp(0x9, EMPTY));
+      schedulePing(nm);
+    }, Math.max(1000, Math.round(base * j)));
+    pingTimer.unref?.();
+  };
+
+  // Traffic resumed: snap straight back to the active cadence instead of
+  // waiting out whatever long timer the idle stage installed.
+  const wake = () => {
+    if (PING_MS <= 0 || alt || pingMode === 0) return;
+    pingMode = 0;
+    if (pingTimer) { clearTimeout(pingTimer); pingTimer = null; }
+    schedulePing(0);
+  };
+
+  if (PING_MS > 0 && !alt) { pingMode = idleMode(); schedulePing(pingMode); }
+
+  
+
+  const dial = (addr, port, { ack = true, lead = EMPTY, ackBytes = null } = {}) => {
     dialing = true;
-    upDesc = `${addr}:${port}`;
-    log2(`[ws] dial ${ip} -> ${upDesc}`);
-    resolveTarget(addr, port, (err, host, family) => {
+    resolveTarget(addr, port, (err, host, family) => {       
       if (dead) return;
       if (err) {
         dialing = false;
-        log2(`[ws] dial-refused ${ip} ${upDesc} ${err.message}`);
-        return std ? drop('target') : finish(json ? 4401 : 1008, json ? CLOSE_REASON[4401] : undefined);
+        if (v2) send(frameOp(0x1, ERR_V2));
+        return finish(v2 ? 4401 : 1008, null);
       }
       up = net.connect({ host, port, family });
-      const ct = setTimeout(() => { if (dialing) { try { up.destroy(); } catch { /* gone */ } upErr(); } }, HS_TIMEOUT);
+      const ct = setTimeout(() => { if (dialing) { try { up.destroy(); } catch {  } upErr(); } }, HS_TIMEOUT);  
       ct.unref?.();
       up.on('connect', () => {
         clearTimeout(ct);
         dialing = false;
-        if (ack) send(std ? frame(BIN_ACK) : frameOp(0x1, json ? Buffer.from('{"type":"connection_ack"}') : EMPTY));
-        if (lead && lead.length) up.write(lead);
-        if (pre.length) { up.write(pre); pre = EMPTY; }
+        if (ack) send(ackBytes ? frame(ackBytes) : (v2 ? frame(ACK_V2) : frame(ACK_COMPAT)));   
+        if (lead && lead.length) upWrite(lead);
+        if (pre.length) { const b = pre; pre = Buffer.alloc(0); upWrite(b); }
       });
-      up.on('data', outWrite);
-      up.on('drain', () => { if (!dead) { try { socket.resume(); } catch { /* gone */ } } });
+      up.on('data', outWrite);   
       up.on('error', upErr);
-      up.on('close', () => finish(1000));
+      up.on('close', () => finish(1000, null));
     });
   };
 
-  /* --- standard client entry: first frame is the protocol header -------------- */
-  const stdStep = () => {
-    if (!hs.length) return;
-    // 0x00 是 A 方言的版本号；B 方言的头必然以十六进制字符开头
-    if (hs[0] === 0x00) {
-      const h = decodeTargetA(hs, UUID_BYTES);
-      if (!h) return;                                // still incomplete
-      if (h.bad) return drop('header:' + h.bad);
-      hs = EMPTY;
-      clearTimeout(hsTimer);
-      log2(`[ws] open ${ip} -> ${h.addr}:${h.port}`);
-      return dial(h.addr, h.port, { lead: h.rest });
-    }
-    if (!ALT_ON) return drop('header:version');
-    const h = decodeTargetB(hs, ALT_DIGEST);
-    if (!h) return;
-    if (h.bad) return drop('header:' + h.bad);
-    hs = EMPTY;
+  
+  const altErr = () => finish(1002, null);          
+
+  const altAStep = () => {
+    const h = parseHead(altBuf, KEY_A_BUF);              
+    if (!h) return;                                 
+    if (h.bad) return altErr();                     
+    altBuf = Buffer.alloc(0);
     clearTimeout(hsTimer);
-    log2(`[ws] open ${ip} -> ${h.addr}:${h.port}`);
-    // B 方言在连接建立时不回任何字节，只有 A 方言回两字节确认
-    dial(h.addr, h.port, { ack: false, lead: h.rest });
+    dial(h.addr, h.port, { ackBytes: Buffer.from([0x00, 0x00]), lead: h.rest });   
   };
 
-  /* --- our own transport: JSON control messages + padded binary data ---------- */
-  const protoMsg = (payload) => {
-    if (payload.length > 8192) return badMsg(4400);
-    let m;
-    try { m = JSON.parse(payload.toString('utf8')); } catch { return badMsg(4400); }
-    if (!m || typeof m.type !== 'string') return badMsg(4400);
+  const altBStep = () => {
+    if (altBuf.length < 58) return;
+    if (altBuf[56] !== 0x0d || altBuf[57] !== 0x0a) return altErr();
+    const given = Buffer.from(altBuf.subarray(0, 56).toString('latin1').toLowerCase(), 'hex');
+    if (given.length !== 28) return altErr();
+    if (KEY_B_HASH.length !== 28 || !crypto.timingSafeEqual(given, KEY_B_HASH)) return altErr();   
+    const r = parseAltBReq(altBuf.subarray(58));
+    if (!r) return;                                 
+    if (r.bad) return altErr();
+    altBuf = Buffer.alloc(0);
+    clearTimeout(hsTimer);
+    dial(r.addr, r.port, { ack: false, lead: r.rest });         
+  };
 
-    const legacy = dialect === 'legacy';
-    const T_INIT = 'connection_init';
-    const T_SUB = legacy ? 'start' : 'subscribe';
-    const T_STOP = legacy ? 'stop' : 'complete';
-
-    if (m.type === T_INIT) {
-      if (initCount++) return badMsg(4429);
-      return doInit(m);
+  
+  
+  const hexish = (b) => {
+    for (const c of b) {
+      if (!((c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66) || c === 0x0d || c === 0x0a)) return false;
     }
-    if (!inited) return badMsg(4400);
-    if (m.type === 'ping') { if (!legacy) send(frameOp(0x1, PONG_TEXT)); return true; }
-    if (m.type === 'pong' || m.type === 'ka') return true;
-    if (m.type === T_STOP) return true;
-
-    if (m.type === T_SUB) {
-      const id = typeof m.id === 'string' || typeof m.id === 'number' ? m.id : null;
-      if (id === null) return badMsg(4400);
-      const field = fieldOf(m.payload && m.payload.query);
-      if (!field) return gqlErr(id, 'Syntax Error: Expected Name, found <EOF>.', null);
-      if (SUBS_SCHEMA.has(field)) {
-        const data = field === 'heartbeat' ? { heartbeat: new Date().toISOString() }
-          : field === 'ticks' ? { ticks: { seq: 1, ts: Date.now() } }
-            : { status: { ok: true, uptime: Math.round(process.uptime()) } };
-        gqlNext(id, data);
-        return true;
-      }
-      return gqlErr(id, `Cannot query field "${field}" on type "Subscription".`, field);
-    }
-    if (m.type === 'query') {
-      const id = typeof m.id === 'string' || typeof m.id === 'number' ? m.id : null;
-      const field = fieldOf(m.payload && m.payload.query);
-      if (id !== null) {
-        if (field === '__typename') gqlNext(id, { __typename: 'Query' });
-        else gqlErr(id, `Cannot query field "${field || 'unknown'}" on type "Query".`, field);
-        if (!legacy) send(frameOp(0x1, Buffer.from(JSON.stringify({ type: 'complete', id }))));
-      }
-      return true;
-    }
-    return badMsg(4400);
-  };
-
-  const SUBS_SCHEMA = new Set(['heartbeat', 'ticks', 'status']);
-  const fieldOf = (q) => {
-    const m = String(q || '').match(/\{\s*([A-Za-z_][A-Za-z0-9_]*)/);
-    return m ? m[1] : null;
-  };
-  const gqlErr = (id, msg, field) => {
-    const payload = dialect === 'legacy'
-      ? { type: 'error', id, payload: { message: msg } }
-      : { type: 'error', id, payload: [{ message: msg, locations: [{ line: 1, column: 3 }], path: field ? [field] : [] }] };
-    send(frameOp(0x1, Buffer.from(JSON.stringify(payload))));
-    return true;
-  };
-  const gqlNext = (id, data) => {
-    send(frameOp(0x1, Buffer.from(JSON.stringify(
-      dialect === 'legacy' ? { type: 'data', id, payload: { data } } : { type: 'next', id, payload: { data } }))));
     return true;
   };
 
-  const badMsg = (code) => {
-    if (dialect === 'legacy') {
-      send(frameOp(0x1, legacyErr(CLOSE_REASON[code] || 'Invalid message received')));
-      finish(code === 4401 ? 1011 : 1002);
-      return false;
-    }
-    finish(code, CLOSE_REASON[code]);
-    return false;
-  };
-
-  const TARGET_KEY = crypto.createHash('sha256').update('t|' + SECRET).digest();
-  const decTarget = (d) => {
+  const altFeed = (data) => {
     try {
-      const buf = Buffer.from(String(d), 'base64');
-      if (buf.length < 29) return null;
-      const dc = crypto.createDecipheriv('aes-256-gcm', TARGET_KEY, buf.subarray(0, 12));
-      dc.setAuthTag(buf.subarray(12, 28));
-      const s = Buffer.concat([dc.update(buf.subarray(28)), dc.final()]).toString('utf8');
-      const i = s.lastIndexOf('\u0000');
-      return i > 0 ? { host: s.slice(0, i), port: Number(s.slice(i + 1)) } : null;
-    } catch { return null; }
+      altBuf = Buffer.concat([altBuf, data]);
+      if (altBuf.length > MAX_BUFFER) return finish(1009, null);
+      if (!altMode) {
+        if (altBuf.length < 17) return;                     
+        if (BIN_A_ON && crypto.timingSafeEqual(altBuf.subarray(1, 17), KEY_A_BUF)) altMode = 'a';
+        else if (BIN_B_ON && altBuf.length < 58 && hexish(altBuf.subarray(0, 58))) return;   
+        else if (BIN_B_ON && altBuf.length >= 58 && altBuf[56] === 0x0d && altBuf[57] === 0x0a &&
+          /^[0-9a-f]{56}$/i.test(altBuf.subarray(0, 56).toString('latin1'))) altMode = 'b';
+        else return altErr();                               
+      }
+      if (altMode === 'a') altAStep();
+      else altBStep();
+    } catch { finish(1011, null); }
   };
 
-  const doInit = (m) => {
-    const p = (m && m.payload) || {};
-    const idb = typeof p.id === 'string' && /^[0-9a-fA-F]{32}$/.test(p.id) ? Buffer.from(p.id, 'hex') : EMPTY;
-    if (idb.length !== 16 || !crypto.timingSafeEqual(idb, UUID_BYTES)) return badMsg(4401);
-
-    let tgt = typeof p.d === 'string' ? decTarget(p.d) : null;
-    if (!tgt && p.target) tgt = { host: p.target.host, port: p.target.port };
-    if (!tgt || typeof tgt.host !== 'string' || !tgt.host || !Number.isInteger(tgt.port) || tgt.port < 1 || tgt.port > 65535) {
-      return badMsg(4401);
+  const step = () => {                                      
+    if (dead || !hs.length) return;
+    const h = parseHead(hs);
+    if (!h) return;                                         
+    if (h.bad) {                                            
+      if (v2) send(frameOp(0x1, ERR_V2));
+      return finish(1008, null);
     }
-    if (Number.isInteger(p.pad) && p.pad >= 128 && p.pad <= 65536) padQ = p.pad;
+    hs = Buffer.alloc(0);
+    clearTimeout(hsTimer);
+    dial(h.addr, h.port, { lead: h.rest });
+  };
 
-    resolveTarget(tgt.host, tgt.port, (err) => {
+  
+  
+  const doInit = (m) => {
+    const p = m.payload;
+    const hex32 = (s) => typeof s === 'string' && /^[0-9a-fA-F]{32}$/.test(s);
+    const idb = p && hex32(p.id) ? Buffer.from(p.id, 'hex') : EMPTY;
+    if (idb.length !== 16 || !crypto.timingSafeEqual(idb, ID)) {
+      send(frameOp(0x1, ERR_V2));
+      return finish(4401, null);
+    }
+    const host = p && p.target && p.target.host;
+    const port = p && p.target && p.target.port;
+
+    
+    
+    const wantPad = p && Number.isInteger(p.pad) && p.pad >= 128 && p.pad <= 65536 ? p.pad : 0;
+    if (wantPad && v2 && !alt) padQ = wantPad;
+    if (typeof host !== 'string' || !host || !Number.isInteger(port) || port < 1 || port > 65535) {
+      send(frameOp(0x1, ERR_V2));                       
+      return finish(4401, null);
+    }
+
+    
+
+    resolveTarget(host, port, (err, ip) => {
       if (dead) return;
-      if (err) return badMsg(4401);
+      if (err) { send(frameOp(0x1, ERR_V2)); return finish(4401, null); }
       inited = true;
       clearTimeout(hsTimer);
-      send(frameOp(0x1, Buffer.from(JSON.stringify(padQ > 0
-        ? { type: 'connection_ack', payload: { pad: padQ } }
-        : { type: 'connection_ack' }))));
-      dial(tgt.host, tgt.port, { ack: false });
+      send(frameOp(0x1, padQ ? ACK_PAD(padQ) : ACK_V2));   
+      dial(ip, port, { ack: false });                        
     });
-    return true;
+  };
+
+  const protoMsg = (payload) => {                            
+    if (payload.length > 8192) { send(frameOp(0x1, ERR_BAD_MSG)); finish(4400, null); return false; }
+    let m;
+    try { m = JSON.parse(payload.toString('utf8')); } catch { send(frameOp(0x1, ERR_BAD_MSG)); finish(4400, null); return false; }
+    if (!m || typeof m.type !== 'string') { send(frameOp(0x1, ERR_BAD_MSG)); finish(4400, null); return false; }
+    if (m.type === 'connection_init') {
+      if (initCount++) { send(frameOp(0x1, ERR_TOO_MANY_INIT)); finish(4429, null); return false; }
+      doInit(m);
+      return true;
+    }
+    if (!inited) { send(frameOp(0x1, ERR_BAD_MSG)); finish(4400, null); return false; }
+    if (m.type === 'ping') { send(frameOp(0x1, PONG_TEXT)); return true; }   
+    if (m.type === 'pong') return true;
+    if (m.type === 'complete') return true;                                 
+
+    
+    if (m.type === 'subscribe') {
+      const id = typeof m.id === 'string' || typeof m.id === 'number' ? m.id : null;
+      if (id !== null) { send(frameOp(0x1, SUB_ERR(id))); send(frameOp(0x1, SUB_DONE(id))); }
+      return true;
+    }
+    send(frameOp(0x1, ERR_BAD_MSG));                                        
+    finish(4400, null);
+    return false;
   };
 
   const onData = (chunk) => {
     if (dead) return;
     lastIn = Date.now();
-    rxB += chunk.length;
+    STATS.bytesIn += chunk.length;                                      
     try {
-      rx = rx.length ? Buffer.concat([rx, chunk]) : chunk;
-      if (rx.length > MAX_BUFFER) return finish(1009);
+      rx = Buffer.concat([rx, chunk]);
+      if (rx.length > MAX_BUFFER) return finish(1009, null);          
       for (;;) {
         const f = readFrame(rx);
         if (!f) break;
-        if (f.err) return finish(1002);
+        if (f.err) return finish(1002, null);                         
         rx = f.rest;
-        if (f.op === 0x8) return finish(1000);
-        if (f.op === 0x9) { send(frameOp(0xa, f.payload)); continue; }
+        if (f.op === 0x8) return finish(1000, null);
+        if (f.op === 0x9) { send(frameOp(0xa, f.payload)); continue; } 
         if (f.op === 0xa) continue;
-        if (f.op === 0x1) {
-          if (std) return drop('text-frame');
-          if (!json) return finish(1002);
-          if (!f.fin || frag.length) return badMsg(4400);
+        if (f.op === 0x1) {                                   
+          if (alt) continue;                                   
+          if (!v2) return finish(1002, null);             
+          if (!f.fin || frag.length) { send(frameOp(0x1, ERR_BAD_MSG)); return finish(4400, null); }   
           if (!protoMsg(f.payload)) return;
           continue;
         }
-        if (f.op !== 0x2 && f.op !== 0x0) return finish(1002);
-
+        if (f.op !== 0x2 && f.op !== 0x0) return finish(1002, null);
         let data;
         if (!f.fin || frag.length) {
           frag = Buffer.concat([frag, f.payload]);
-          if (frag.length > MAX_FRAME) return finish(1009);
+          if (frag.length > MAX_FRAME) return finish(1009, null);
           if (!f.fin) continue;
-          data = frag; frag = EMPTY;
+          data = frag; frag = Buffer.alloc(0);
         } else data = f.payload;
-
-        if (std) {
-          if (up) upWrite(data);
-          else if (dialing) { pre = Buffer.concat([pre, data]); if (pre.length > MAX_FRAME) return finish(1009); }
-          else { hs = Buffer.concat([hs, data]); if (hs.length > 65536) return drop('header-too-long'); stdStep(); }
-          if (dead) return;
-          continue;
-        }
 
         if (padQ > 0) {
           data = decUnit(data);
-          if (!data) return badMsg(4400);
-          if (!data.length) continue;
+          if (!data) { send(frameOp(0x1, ERR_BAD_MSG)); return finish(4400, null); }
+          if (!data.length) continue;                     
+        }
+
+        // payload arriving means the link is in use: back to full speed and
+        // nominal cadence immediately
+        lastData = Date.now();
+        wake();
+
+        if (alt) {
+          if (up) upWrite(data);
+          else if (dialing) {
+            pre = Buffer.concat([pre, data]);
+            if (pre.length > MAX_FRAME) return finish(1009, null);
+          } else altFeed(data);
+          if (dead) return;
+          continue;
         }
         if (up) upWrite(data);
-        else if (dialing) { pre = Buffer.concat([pre, data]); if (pre.length > MAX_FRAME) return finish(1009); }
-        else return badMsg(4400);
+        else if (dialing) {
+          pre = Buffer.concat([pre, data]);
+          if (pre.length > MAX_FRAME) return finish(1009, null);
+        } else if (v2) {
+          
+          send(frameOp(0x1, ERR_BAD_MSG));
+          return finish(4400, null);
+        } else {
+          hs = Buffer.concat([hs, data]);                 
+          if (hs.length > 65536) return finish(1002, null);
+          step();
+        }
         if (dead) return;
       }
     } catch {
-      finish(1011);
+      finish(1011, null);                       
     }
   };
 
   socket.on('data', onData);
-  socket.on('timeout', () => finish(1000));
-  socket.on('error', () => drop('socket-error'));
-  socket.on('close', () => {
-    dead = true;
-    sessions.delete(socket);
-    if (up) { try { up.destroy(); } catch { /* gone */ } }
-    clearInterval(pinger);
-    clearInterval(idleReap);
-    clearTimeout(hsTimer);
-    clearTimeout(outTimer);
-  });
+  socket.on('timeout', () => finish(1000, null));
+  socket.on('close', () => { dead = true; sessions.delete(socket); if (up) { try { up.destroy(); } catch {  } } clearTimeout(pingTimer); clearInterval(idleReap); clearTimeout(hsTimer); clearTimeout(outTimer); });
+  socket.on('error', () => finish(1000, null));
 
-  if (rx.length) {
-    // 升级请求本身携带的首批帧
-    const chunk = rx; rx = EMPTY; onData(chunk);
+  // Bytes that arrive in the same packet as the upgrade request land in `head`,
+  // not in a later 'data' event. Feed them through now, otherwise the socket
+  // just sits idle until HS_TIMEOUT tears it down.
+  if (alt) {
+    if (hs.length) { const b = hs; hs = EMPTY; altFeed(b); }
+    // `head` holds raw client frames, not a decoded payload: it has to go
+    // through the frame reader like every later chunk, or a client that writes
+    // the upgrade request and its first frame in one packet is refused.
+    if (!dead && rx.length) { const b = rx; rx = EMPTY; onData(b); }
+  } else {
+    step();
+    if (!dead && rx.length) { const b = rx; rx = EMPTY; onData(b); }
   }
 }
 
-/* --------------------------------------------------------------- http server */
-
-export const server = http.createServer(handleHttp);
-
-server.headersTimeout = 60_000;
-server.requestTimeout = 60_000;
-server.keepAliveTimeout = 65_000;
-server.timeout = 0;
-
-server.on('clientError', (e, socket) => {
-  // 语法错误的请求回 400 页，不是直接掐断（真前置服务器都这么做）
+export const server = http.createServer({ keepAlive: false }, (req, res) => {
   try {
-    const overflow = e && e.code === 'HPE_HEADER_OVERFLOW';
-    const body = overflow ? PAGE_413 : PAGE_400;
-    socket.end('HTTP/1.1 ' + (overflow ? '413 Request Entity Too Large' : '400 Bad Request') +
-      '\r\nServer: ' + BANNER + '\r\nDate: ' + httpDate() + '\r\nContent-Type: text/html\r\n' +
-      'Content-Length: ' + Buffer.byteLength(body) + '\r\nConnection: close\r\n\r\n' + body);
-  } catch { /* gone */ }
-  try { socket.destroy(); } catch { /* gone */ }
+    const pname = reqPath(req.url);
+    
+    if (HEALTH_PATH) {
+      if (pname === HEALTH_PATH) {
+        try { res.socket.end(rawHealth()); } catch {  }
+        return;
+      }
+    }
+    if (PANEL) {
+      if (pname === '/' || pname === '/healthz') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', connection: 'close' });
+        return res.end(PANEL_PAGE);
+      }
+    }
+
+    if (pname === null) { try { res.socket.end(raw404()); } catch {  } return; }
+    STATS.requests++;
+    const r = FACADE.handle(pname, req.method, req.headers);
+    if (!r) { try { res.socket.end(raw404()); } catch {  } return; }
+    if (r.stream) { streamReply(res.socket, r, req.method); return; }
+    const out = rawReply(r, req.method);
+    STATS.bytesOut += out.length;
+    try { res.socket.end(out); } catch {  }
+  } catch { deny(req.socket, null); }
 });
 
-const denyWs = (socket, pname) => {
-  // 走普通 HTTP 响应：和该路径上的 GET 完全一致，没有升级失败的特异形态
-  const asset = pname === null ? null : lookup(pname);
-  const body = asset ? asset.body : Buffer.from(PAGE_404);
-  const type = asset ? asset.type : MIME['.html'];
-  const status = asset ? 200 : 404;
-  try {
-    socket.end(`HTTP/1.1 ${status} ${status === 200 ? 'OK' : 'Not Found'}\r\n` +
-      (SHELL === 'none' ? '' : `Server: ${BANNER}\r\n`) +
-      `Date: ${httpDate()}\r\nContent-Type: ${type}\r\nContent-Length: ${body.length}\r\n` +
-      `Connection: close\r\n\r\n` + (Buffer.isBuffer(body) ? body.toString('binary') : body), 'binary');
-  } catch { /* gone */ }
-  setTimeout(() => { try { socket.destroy(); } catch { /* gone */ } }, 1000).unref?.();
-};
+server.on('clientError', (_e, socket) => deny(socket, null));   
 
 server.on('upgrade', (req, socket, head) => {
   try {
     socket.setNoDelay(true);
     let url;
-    try { url = new URL(req.url, 'http://h'); } catch { return denyWs(socket, null); }
+    try { url = new URL(req.url, 'http://x'); } catch { return deny(socket, null); }   
 
     const key = req.headers['sec-websocket-key'];
     const ver = req.headers['sec-websocket-version'];
-    const offered = String(req.headers['sec-websocket-protocol'] || '').split(',').map((s) => s.trim()).filter(Boolean);
+    const offered = String(req.headers['sec-websocket-protocol'] || '')
+      .split(',').map((s) => s.trim()).filter(Boolean);
+
     const selected = WIRE2 ? offered.find((p) => SUBS.includes(p)) : null;
 
+    
+    
+    const altOk = BIN_ON && offered.length === 0;
     const okPath = url.pathname === ENDPOINT;
-    // 标准客户端不携带子协议，走二进制入口；带子协议的走 JSON 入口
-    const standard = !selected;
-    const okGate = WIRE2 ? (!!selected || standard) : standard;
+    const okGate = WIRE2 ? (!!selected || altOk) : true;
+    if (!okPath || !key || ver !== '13' || !okGate || sessions.size >= MAX_SESSIONS) return deny(socket, url.pathname);   
 
-    if (!okPath || !key || ver !== '13' || !okGate || sessions.size >= MAX_SESSIONS) {
-      log2(`[ws] deny ${clientIp(req)} path=${okPath ? 'ok' : 'miss'} sub=${offered.length ? 'yes' : 'no'}`);
-      return denyWs(socket, url.pathname);
+    
+    let early = Buffer.alloc(0);
+    if (!WIRE2 && url.searchParams.has('ed')) {
+      const s = String(offered[offered.length - 1] || '').trim();
+      if (s) early = Buffer.from(s.replace(/[^A-Za-z0-9+/=_-]/g, ''), 'base64');
     }
 
     const lines = [
       'HTTP/1.1 101 Switching Protocols',
-      SHELL === 'none' ? null : 'Server: ' + BANNER,
-      'Date: ' + httpDate(),
-      'Connection: Upgrade',
       'Upgrade: websocket',
+      'Connection: Upgrade',
       'Sec-WebSocket-Accept: ' + acceptKey(key),
-    ].filter(Boolean);
-    if (selected) lines.push('Sec-WebSocket-Protocol: ' + selected);
+    ];
+    if (selected) lines.push('Sec-WebSocket-Protocol: ' + selected);   
     socket.write(lines.join('\r\n') + '\r\n\r\n');
 
-    log1(`[ws] open ${clientIp(req)} ${selected ? 'json' : 'bin'}`);
-    session(socket, {
-      head,
-      std: !selected,
-      json: !!selected,
-      dialect: selected === 'graphql-ws' ? 'legacy' : 'modern',
-    });
-  } catch {
-    try { socket.destroy(); } catch { /* gone */ }
-  }
+    session(socket, { early, head, v2: WIRE2 && !altOk, alt: altOk });
+  } catch { deny(socket, null); }   
 });
 
-server.on('error', (e) => { warn('[srv] ' + (e && e.message)); process.exit(1); });
+async function startDiscord() {
+  if (!DISCORD_TOKEN) { log('[bot] no token configured - api only'); return; }
+  let discord;
+  try { discord = await import('discord.js'); } catch { log('[bot] discord.js not installed - api only'); return; }
+  const { Client, GatewayIntentBits, REST, Routes, SlashCommandBuilder } = discord;
+  const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+  client.on('error', (e) => log('[bot] gateway error:', e?.message || e));       
+  client.once('ready', async (c) => {
+    log(`[bot] online as ${c.user.tag}`);
+    try {
+      const rest = new REST().setToken(DISCORD_TOKEN);
+      await rest.put(Routes.applicationCommands(c.application.id), {            
+        body: [new SlashCommandBuilder().setName('ping').setDescription('pong')],
+      });
+    } catch (e) { log('[bot] command registration failed:', e.message); }
+  });
+  client.on('interactionCreate', async (i) => {
+    try { if (i.isChatInputCommand() && i.commandName === 'ping') await i.reply('pong'); }
+    catch {  }
+  });
+  client.login(DISCORD_TOKEN).catch((e) => log('[bot] login failed:', e.message));
+}
 
-/* --------------------------------------------------------------------- cli */
+server.on('error', (e) => { log('[srv] listen error:', e.message); process.exit(1); });  
 
-function printHelp() {
-  console.log(`usage: node app.js [--links|--help]
-
-env:
-  PORT                 listen port (default 10000)
-  SECRET               stable secret; derives the node id and the route
-  NODE_ID              fixed node id (uuid or 32 hex) — overrides the derivation
-  ENDPOINT             private route (default derived from SECRET)
-  SITE_SHELL           site | nginx | none   (default site)
-  SITE_DIR             serve a directory instead of the built-in site
-  SERVER_BANNER        response banner (default nginx/1.24.0)
-  LOG                  0 silent · 1 session lines · 2 connection detail
-  WIRE2=0              disable the JSON transport on the private route
-  KEY_B                second credential; also enables the B dialect
-  ALT=1                enable the B dialect without a separate credential
-  HEALTH_PATH          optional JSON health route
-  ALLOW_LOOPBACK=1     permit 127.0.0.0/8 targets (tests only)
-  ALLOW_PRIVATE=1      permit RFC1918 targets (tests only)
-
-link output:
-  LINK_HOST            public hostname for the share link
-  LINK_PORT            public port (default 443)
-  LINK_NAME            display name (default ${APP})
-  LINK_TLS=0           emit security=none`);
+function tlsOptions() {
+  const load = (v) => (/-----BEGIN /.test(v) ? v : fs.readFileSync(v));
+  try {
+    return { cert: load(TLS_CERT), key: load(TLS_KEY) };
+  } catch (e) {
+    console.error('[cfg] TLS_CERT / TLS_KEY could not be read: ' + (e?.message || e));
+    process.exit(1);
+  }
 }
 
 export function start() {
-  server.listen(PORT, BIND, () => {
-    log1(`[srv] up ${BIND}:${PORT} shell=${SHELL}`);
-    if (!env.SECRET) warn('[srv] SECRET not set - route and node id change on restart');
-    printLinksIfAsked();
+  saveState({ endpoint: ENDPOINT, secret: SECRET });
+  if (!PROFILE_KEYS.includes(PROFILE)) {
+    log('[warn] unknown PROFILE "' + PROFILE + '" - serving the nginx page instead; known: ' + PROFILE_KEYS.join(' '));
+  }
+
+  // One port, two protocols.
+  //
+  // Where something in front already terminates TLS (a PaaS edge, a load
+  // balancer) the client speaks plaintext HTTP to us and we must not wrap it
+  // again: TLS-in-TLS is a louder signature than plaintext origin traffic.
+  // Where nothing is in front (a bare TCP port on a game host or a VPS) the
+  // client opens with a TLS ClientHello and there is no other way to keep the
+  // link from being plaintext on the wire. A single leading byte tells the
+  // two apart, so the same build serves both deployments.
+  let listener = server;
+  if (TLS_ON) {
+    const secure = tls.createServer(tlsOptions(), (s) => { server.emit('connection', s); });
+    secure.on('tlsClientError', () => {  });
+    secure.on('error', () => {  });
+    listener = net.createServer((sock) => {
+      // A client that connects and then says nothing must not hold a slot.
+      const t = setTimeout(() => { try { sock.destroy(); } catch {  } }, HS_TIMEOUT);
+      t.unref?.();
+      sock.once('readable', () => {
+        const b = sock.read(1);
+        if (!b) return;
+        clearTimeout(t);
+        sock.unshift(b);
+        if (b[0] === 0x16) secure.emit('connection', sock);
+        else server.emit('connection', sock);
+        // we paused implicitly by reading in paused mode; hand it back
+        sock.resume();
+      });
+      sock.on('error', () => { try { sock.destroy(); } catch {  } });
+    });
+  }
+
+  listener.listen(PORT, BIND, () => {
+    log(`[srv] listening on ${BIND}:${PORT}`);
+    log(`[srv] surface=${PROFILE} transport=${TLS_ON ? 'tls' : 'http (expect tls at the edge)'}`);
+    
+    log('[srv] node=' + crypto.createHash('sha256').update(ID).digest('hex').slice(0, 8));
+    if (!env.ENDPOINT && ENDPOINT !== SAVED.endpoint) {
+      console.log('[srv] generated endpoint: ' + ENDPOINT + (STATE_FILE ? ' (saved to ' + STATE_FILE + ')' : ' (STATE_FILE empty - pin it with ENDPOINT)'));
+    }
+    if (bool(env.SHOW_KEYS, false)) {
+      console.log('[srv] endpoint = ' + ENDPOINT);
+      console.log('[srv] secret   = ' + SECRET);
+      console.log('[srv] node id  = ' + ID.toString('hex') + (ID_FROM_ENV ? ' (from NODE_ID)' : ' (derived from secret)'));
+      if (BIN_A_ON) console.log('[srv] key A    = ' + KEY_A_STR);
+      if (BIN_B_ON) console.log('[srv] key B    = ' + KEY_B_PW);
+    }
+    if (BIND === '0.0.0.0' && !TLS_ON) log('[warn] plaintext origin on a public interface - correct only when something in front terminates TLS');
+    if (!env.SECRET) log('[warn] secret was generated for this run - it changes on restart; set it in the environment for a stable deployment');
+    startDiscord();
   });
   return server;
 }
 
-function printLinksIfAsked() {
-  if (!bool(env.SHOW_LINKS, false)) return;
-  if (!env.LINK_HOST) { warn('[srv] SHOW_LINKS=1 needs LINK_HOST'); return; }
-  try {
-    const port = Number(env.LINK_PORT || 443);
-    const list = clientLinks({ host: env.LINK_HOST, port, name: env.LINK_NAME || APP, tls: bool(env.LINK_TLS, true), path: ENDPOINT, key: UUID, secret: ALT_ON ? PASSWORD : null });
-    for (const l of list) console.log(l);
-  } catch (e) { warn('[srv] link error ' + e.message); }
-}
-
 const isMain = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
 if (isMain) {
-  const argv = process.argv.slice(2);
-  if (argv.includes('--links') || argv.includes('--sub')) {
-    const host = env.LINK_HOST;
-    if (!host) { console.error('LINK_HOST is required, e.g. LINK_HOST=node.example.com node app.js --links'); process.exit(1); }
-    const port = Number(env.LINK_PORT || 443);
-    const list = clientLinks({ host, port, name: env.LINK_NAME || APP, tls: bool(env.LINK_TLS, true), path: ENDPOINT, key: UUID, secret: ALT_ON ? PASSWORD : null });
-    if (argv.includes('--sub')) console.log(Buffer.from(list.join('\n')).toString('base64'));
-    else for (const l of list) console.log(l);
-    process.exit(0);
-  }
-  if (argv.includes('--help') || argv.includes('-h')) { printHelp(); process.exit(0); }
-  process.on('uncaughtException', (e) => { warn('[fatal] ' + (e && e.message)); process.exit(1); });
-  process.on('unhandledRejection', (e) => warn('[fatal] rejection ' + (e && e.message)));
+  process.on('uncaughtException', (e) => { console.error('[fatal]', e?.message || e); process.exit(1); });
+  process.on('unhandledRejection', (e) => { console.error('[fatal] rejection', e?.message || e); });
   start();
 }
-
-export { UUID, ENDPOINT };

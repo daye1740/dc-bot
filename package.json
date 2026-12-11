@@ -1,15 +1,16 @@
 {
-  "name": "beacon",
-  "version": "3.4.0",
+  "name": "ws-subscription-gateway",
+  "version": "3.5.0",
   "private": true,
+  "description": "Single-file Node WebSocket subscription gateway (GraphQL-over-WS transport). Zero dependencies.",
   "type": "module",
-  "description": "Status page service with a websocket route.",
   "main": "app.js",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "start": "node app.js",
-    "links": "node app.js --links"
+    "test": "node selftest.mjs"
   },
-  "engines": {
-    "node": ">=18"
-  }
+  "dependencies": {}
 }
