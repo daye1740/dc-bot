@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// service entrypoint - configuration via environment variables (see DEPLOY.md)
+// service entrypoint - configuration via environment variables
 
 import http from 'node:http';
 import net from 'node:net';
@@ -17,12 +17,11 @@ const bool = (v, d = false) => (v === undefined ? d : v === '1' || v === 'true')
 const PORT = Number(env.PORT || 8080);
 const BIND = env.BIND || '0.0.0.0';
 
-// Which role this host plays in public. The role is what makes a given
-// volume of traffic explicable, so it is a deployment decision, not decor.
+// Which surface preset this host serves. It selects the pages, the object
+// catalogue and the cache headers, so it is a deployment setting, not decor.
 const PROFILE = String(env.PROFILE || 'mirror').toLowerCase();
 
-// Traffic accounting. These are real counters: /api/stats reports them so the
-// published story and the actual bytes never disagree.
+// Byte and request counters. /api/stats reports these values directly.
 const STATS = { bytesIn: 0, bytesOut: 0, requests: 0, sessions: 0 };
 const WIRE2 = bool(env.WIRE2, true);          
 const QUIET = bool(env.QUIET, false);
@@ -48,29 +47,41 @@ const saveState = (o) => {
     try { fs.chmodSync(STATE_FILE, 0o600); } catch {  }
   } catch {  }
 };
+// ENDPOINT is a path, not just a file name. The mirror surface generates
+// nested ones (`/dl/debian-12.5.0.iso`), so the check must accept them, and
+// what it refuses is only what stops being a plain path: an empty segment,
+// `//`, and `.`/`..` traversal.
+const EP_OK = (s) => typeof s === 'string' && s.length <= 201 &&
+  /^\/(?:[A-Za-z0-9._~-]+\/)*[A-Za-z0-9._~-]+$/.test(s) &&
+  !s.split('/').some((seg) => seg === '.' || seg === '..');
+
 const SAVED = loadState();
 const ENDPOINT = env.ENDPOINT ||
-  (typeof SAVED.endpoint === 'string' && /^\/[A-Za-z0-9._~-]{1,200}$/.test(SAVED.endpoint)
+  (EP_OK(SAVED.endpoint)
     ? SAVED.endpoint
     : pickEndpoint(PROFILE));
 const SECRET = env.SECRET ||
   (typeof SAVED.secret === 'string' && /^[!-~]{8,200}$/.test(SAVED.secret)
     ? SAVED.secret
     : crypto.randomBytes(32).toString('hex'));
-const ID_FROM_ENV = /^[0-9a-fA-F]{32}$/.test(env.NODE_ID || '');
+// NODE_ID pins the wire id. The dashed UUID a client shows (8-4-4-4-12) and
+// the 32 hex characters it is made of name the same 16 bytes, so both are
+// accepted and the dashes are simply dropped.
+const NODE_ID_HEX = env.NODE_ID === undefined ? '' : String(env.NODE_ID).replace(/-/g, '');
+const ID_FROM_ENV = /^[0-9a-fA-F]{32}$/.test(NODE_ID_HEX);
 const ID = ID_FROM_ENV
-  ? Buffer.from(env.NODE_ID, 'hex')          
+  ? Buffer.from(NODE_ID_HEX, 'hex')          
   : crypto.createHash('sha256').update(SECRET).digest().subarray(0, 16);          
 
 const die = (msg) => { console.error('[cfg] ' + msg); process.exit(1); };
-if (env.ENDPOINT !== undefined && !/^\/[A-Za-z0-9._~-]{1,200}$/.test(env.ENDPOINT)) {
-  die('ENDPOINT must start with / and use only A-Za-z0-9._~- .');
+if (env.ENDPOINT !== undefined && !EP_OK(env.ENDPOINT)) {
+  die('ENDPOINT must start with / and be a plain path of A-Za-z0-9._~- segments (no empty, . or .. segments).');
 }
 if (env.SECRET !== undefined && !/^[!-~]{8,200}$/.test(env.SECRET)) {
   die('SECRET must be 8-200 printable ASCII characters without spaces.');
 }
 if (env.NODE_ID !== undefined && !ID_FROM_ENV) {
-  die('NODE_ID must be 32 hex characters.');
+  die('NODE_ID must be a UUID (8-4-4-4-12) or 32 hex characters.');
 }
 
 const BIN_A_ON = bool(env.BIN_A, true);
@@ -154,12 +165,10 @@ const HS_TIMEOUT = Number(env.HS_TIMEOUT_MS || 10_000);
 
 // --- idle behaviour --------------------------------------------------------
 // Two rules drive this, in order:
-//   1. throughput is never capped. When bytes are moving, they move at line
+//   1. throughput is never capped. When bytes are moving they move at link
 //      speed: no sleeps, no token bucket, no artificial pacing.
-//   2. only a genuinely silent link is allowed to look quiet. A real server's
-//      idle keep-alive is not a fixed 30s pulse for hours on end, so the
-//      heartbeat stretches out as silence grows and snaps back the instant
-//      traffic resumes.
+//   2. the keep-alive interval grows while the connection carries no data and
+//      returns to its nominal cadence as soon as data moves again.
 //
 // ACTIVE  <= IDLE_ACTIVE_MS since last byte  -> nominal interval
 // QUIET   <= IDLE_DEEP_MS                    -> x PING_QUIET_MULT
@@ -169,18 +178,15 @@ const IDLE_DEEP_MS = Math.max(IDLE_ACTIVE_MS, Number(env.IDLE_DEEP_MS || 300_000
 const PING_QUIET_MULT = Math.min(20, Math.max(1, Number(env.PING_QUIET_MULT || 3)));
 const PING_DEEP_MULT = Math.min(60, Math.max(PING_QUIET_MULT, Number(env.PING_DEEP_MULT || 9)));
 
-// 0 = never reap. An idle connection that stays up is not a fingerprint by
-// itself; a connection that dies on an exact schedule is.
+// 0 = never reap. An idle connection may stay open indefinitely.
 const IDLE_TIMEOUT = Number(env.IDLE_TIMEOUT_MS !== undefined ? env.IDLE_TIMEOUT_MS : 0);
 const IDLE_TICK = Math.max(1000, Math.min(15_000, Math.floor(Math.max(IDLE_TIMEOUT, 4000) / 4)));
 const PING_MS = Number(env.PING_MS || 30_000);
 const PING_JITTER = Math.min(0.9, Math.max(0, Number(env.PING_JITTER ?? 0.3) || 0));
 
-// TLS is opt-in and only makes sense where something in front is not already
-// terminating it. On a PaaS the edge does TLS; adding a second layer inside
-// the container produces TLS-in-TLS, which is a worse signature than plaintext
-// origin traffic. On a bare TCP port there is nothing in front, so this must
-// be on or the link is plaintext on the wire.
+// TLS is opt-in. Set it when the port is exposed directly; leave it off when
+// a load balancer or platform edge already terminates TLS, because a second
+// layer inside the container is redundant and costs an extra handshake.
 const TLS_CERT = env.TLS_CERT ? String(env.TLS_CERT) : '';
 const TLS_KEY = env.TLS_KEY ? String(env.TLS_KEY) : '';
 const TLS_ON = !!(TLS_CERT && TLS_KEY);
@@ -215,9 +221,8 @@ const PANEL_PAGE = '<!doctype html><html lang="en"><head><meta charset="utf-8">'
 
 const SERVER_BANNER = env.SERVER_BANNER === undefined ? 'nginx/1.24.0' : String(env.SERVER_BANNER);
 
-// The public surface. Role first: whatever volume this host moves has to be
-// something the declared role could plausibly serve, otherwise nothing else
-// on this page matters.
+// The public surface: the pages, the object catalogue and the headers the
+// selected preset serves.
 const FACADE = createFacade({
   profile: PROFILE,
   siteDir: env.SITE_DIR || '',
@@ -654,13 +659,11 @@ function session(socket, { early, head, v2, alt = false }) {
 
   
 
-  // Heartbeat, three stages.
+  // Keep-alive, three stages.
   //
-  // This never touches throughput: while bytes are moving the link runs at
-  // line speed and the pulse keeps its nominal cadence. The interval only
-  // stretches while the link is genuinely silent. A fixed 30s pulse held for
-  // hours is a machine fingerprint; a link that quiets down and wakes up is
-  // what ordinary keep-alive looks like.
+  // This never touches throughput: while bytes are moving the connection runs
+  // at link speed and the pulse keeps its nominal cadence. The interval only
+  // stretches while the connection carries nothing.
   let pingTimer = null;
   let pingMode = 0;                                  // 0 active, 1 quiet, 2 deep
 
@@ -725,7 +728,21 @@ function session(socket, { early, head, v2, alt = false }) {
   };
 
   
-  const altErr = () => finish(1002, null);          
+  // A wrong suite, a wrong password or a malformed handshake gets no reply:
+  // the connection is torn down without a close frame. `finish()` writes one,
+  // and a close frame here would be a protocol-level answer that a plain
+  // HTTP/1.1 stack would not send.
+  const altErr = () => {
+    if (dead) return;
+    dead = true;
+    sessions.delete(socket);
+    clearTimeout(pingTimer);
+    clearInterval(idleReap);
+    clearTimeout(hsTimer);
+    clearTimeout(outTimer);
+    if (up) { try { up.destroy(); } catch {  } }
+    try { socket.destroy(); } catch {  }
+  };
 
   const altAStep = () => {
     const h = parseHead(altBuf, KEY_A_BUF);              
@@ -886,8 +903,8 @@ function session(socket, { early, head, v2, alt = false }) {
           if (!data.length) continue;                     
         }
 
-        // payload arriving means the link is in use: back to full speed and
-        // nominal cadence immediately
+        // payload arriving means the connection is in use: nominal cadence
+        // from here
         lastData = Date.now();
         wake();
 
@@ -1053,13 +1070,10 @@ export function start() {
 
   // One port, two protocols.
   //
-  // Where something in front already terminates TLS (a PaaS edge, a load
-  // balancer) the client speaks plaintext HTTP to us and we must not wrap it
-  // again: TLS-in-TLS is a louder signature than plaintext origin traffic.
-  // Where nothing is in front (a bare TCP port on a game host or a VPS) the
-  // client opens with a TLS ClientHello and there is no other way to keep the
-  // link from being plaintext on the wire. A single leading byte tells the
-  // two apart, so the same build serves both deployments.
+  // When a platform edge or load balancer already terminates TLS, the request
+  // arrives as plaintext HTTP and must not be wrapped again. When the port is
+  // exposed directly, the request opens with a TLS ClientHello. A single
+  // leading byte tells the two apart, so the same build serves both setups.
   let listener = server;
   if (TLS_ON) {
     const secure = tls.createServer(tlsOptions(), (s) => { server.emit('connection', s); });

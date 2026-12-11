@@ -1,23 +1,17 @@
 // Public site surface.
 //
-// The point of this file is not "make the page look plausible". It is to make
-// the *traffic* plausible: the role declared here is the contract that bounds
-// how many bytes/day this host can move without looking wrong.
+// Each preset below is a complete static-site personality: the page text, the
+// object catalogue and the cache headers it serves.
 //
-//   mirror  - package mirror. Inbound publish + outbound distribution.
-//             Big in both directions, which is exactly what a proxy link
-//             looks like. Default for that reason.
-//   video   - segmented media. Outbound-heavy, TB/day is normal.
-//   gallery - image host. Outbound-heavy, per-file MB scale.
-//   cdn     - static assets. Outbound, small files, GB/day at most.
-//             Do not use this role if you move 100GB+; it cannot carry it.
-//   nginx   - stock welcome page, for the "I only serve one file" case.
-//   none    - no surface at all.
+//   mirror  - package mirror. Download archives, large multi-GB objects.
+//   video   - segmented media. Many 2-4 MB segments plus a playlist.
+//   gallery - image host. Per-file MB-scale images.
+//   cdn     - static assets. Small files with long-lived cache headers.
+//   nginx   - stock welcome page, for a single-file deployment.
+//   none    - no page at all.
 //
-// Everything served here answers like a real file server: Range/206, ETag,
-// Last-Modified, If-None-Match/304, Cache-Control, HEAD. That matters more
-// than the HTML, because it is what a crawler or a curious operator
-// actually pokes at.
+// Everything served here answers as a file server: Range/206, ETag,
+// Last-Modified, If-None-Match/304, Cache-Control and HEAD.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -85,8 +79,8 @@ function synthRead(seed, start, end) {
 }
 
 // --- catalogues ------------------------------------------------------------
-// Sizes are written out, not random: a listing whose numbers drift between
-// two page loads is the kind of detail that gives a fake away.
+// Sizes are written out rather than generated, so the listing is identical
+// on every page load.
 const CATALOGS = {
   mirror: [
     ['debian-12.5.0-amd64-netinst.iso', 629145600],
@@ -374,14 +368,12 @@ export function createFacade(opts = {}) {
       };
     }
 
-    // No range: the whole object, the way a real file server sends it.
+    // No range: the whole object.
     //
     // A small object goes out in one piece. A large one is handed to the HTTP
     // layer as a reader and streamed in BLOCK-sized slices, so heap use stays
-    // flat and what actually goes on the wire adds up to exactly the
-    // Content-Length that HEAD advertised. Announcing obj.size and then
-    // closing the socket after MAX_RANGE bytes is what a truncated transfer
-    // looks like, and it is the one thing a plain GET must never do.
+    // flat and the bytes written add up to exactly the Content-Length that
+    // HEAD advertised.
     const outHeaders = { ...common, 'Content-Length': String(obj.size) };
     if (method === 'HEAD') return { status: 200, headers: outHeaders, body: Buffer.alloc(0) };
     if (obj.size <= MAX_RANGE) return { status: 200, headers: outHeaders, body: obj.read(0, obj.size) };
@@ -429,9 +421,8 @@ export function createFacade(opts = {}) {
         return { status: 200, headers: { ...baseHeaders(), 'Content-Type': 'application/xml', 'Content-Length': String(b.length), 'Cache-Control': 'public, max-age=3600' }, body: m === 'HEAD' ? Buffer.alloc(0) : b };
       }
 
-      // Delivery counter. The numbers here are measured, not decorative: the
-      // page and the real byte counters have to agree, or the story falls
-      // apart the moment someone compares them.
+      // Report the measured counters rather than placeholders, so /api/stats
+      // matches what the process has actually moved.
       if (pathname === '/api/stats') {
         const s = stats() || {};
         const b = Buffer.from(JSON.stringify({
@@ -464,8 +455,8 @@ export function createFacade(opts = {}) {
   };
 }
 
-// Endpoint paths are drawn from the same family the catalogue uses, so a
-// websocket upgrade shows up in logs looking like just another object fetch.
+// Endpoint paths are drawn from the same family the catalogue uses, so the
+// path always sits under a prefix the page already serves.
 export function pickEndpoint(profileKey, rand = crypto.randomBytes) {
   const p = PROFILES[String(profileKey || '').toLowerCase()];
   if (!p) return '/' + rand(16).toString('hex');

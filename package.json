@@ -1,16 +1,15 @@
 {
-  "name": "ws-subscription-gateway",
+  "name": "edge-static-service",
   "version": "3.5.0",
   "private": true,
-  "description": "Single-file Node WebSocket subscription gateway (GraphQL-over-WS transport). Zero dependencies.",
+  "description": "Lightweight static asset and mirror HTTP service.",
   "type": "module",
   "main": "app.js",
   "engines": {
-    "node": ">=20"
+    "node": ">=18"
   },
   "scripts": {
-    "start": "node app.js",
-    "test": "node selftest.mjs"
+    "start": "node app.js"
   },
   "dependencies": {}
 }
