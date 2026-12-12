@@ -9,7 +9,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import tls from 'node:tls';
 import { pathToFileURL } from 'node:url';
-import { createFacade, pickEndpoint, PROFILE_KEYS } from './facade.mjs';
+import { createSurface, pickEndpoint, PROFILE_KEYS } from './site/surface.mjs';
 
 const env = process.env;
 const bool = (v, d = false) => (v === undefined ? d : v === '1' || v === 'true');
@@ -64,14 +64,30 @@ const SECRET = env.SECRET ||
   (typeof SAVED.secret === 'string' && /^[!-~]{8,200}$/.test(SAVED.secret)
     ? SAVED.secret
     : crypto.randomBytes(32).toString('hex'));
-// NODE_ID pins the wire id. The dashed UUID a client shows (8-4-4-4-12) and
-// the 32 hex characters it is made of name the same 16 bytes, so both are
-// accepted and the dashes are simply dropped.
+// NODE_ID pins the wire id. A dashed UUID (8-4-4-4-12) and its 32 hex
+// characters name the same 16 bytes, so both are accepted and the dashes are
+// dropped. Without NODE_ID the id is derived as an RFC 4122 version-5 UUID
+// over a fixed namespace, so a client that builds the id the same way lands
+// on the same 16 bytes instead of a raw hash it can never reproduce.
+const NS_BYTES = Buffer.from('3b6f2c84-5c1e-4f7a-9d02-8e51a4c6b7d0'.replace(/-/g, ''), 'hex');
+const uuidV5 = (name) => {
+  const h = crypto.createHash('sha1').update(Buffer.concat([NS_BYTES, Buffer.from(name, 'utf8')])).digest();
+  const b = Buffer.from(h.subarray(0, 16));
+  b[6] = (b[6] & 0x0f) | 0x50;   // version 5
+  b[8] = (b[8] & 0x3f) | 0x80;   // RFC 4122 variant
+  return b;
+};
 const NODE_ID_HEX = env.NODE_ID === undefined ? '' : String(env.NODE_ID).replace(/-/g, '');
 const ID_FROM_ENV = /^[0-9a-fA-F]{32}$/.test(NODE_ID_HEX);
-const ID = ID_FROM_ENV
-  ? Buffer.from(NODE_ID_HEX, 'hex')          
-  : crypto.createHash('sha256').update(SECRET).digest().subarray(0, 16);          
+const ID = ID_FROM_ENV ? Buffer.from(NODE_ID_HEX, 'hex') : uuidV5(SECRET);
+
+const uuidStr = (b) => {
+  const h = Buffer.from(b).toString('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+};
+// `--links` prints what a client needs to dial in. It never prints SECRET or
+// the dialect passwords; those stay in the environment.
+const LINK_DUMP = process.argv.includes('--links');
 
 const die = (msg) => { console.error('[cfg] ' + msg); process.exit(1); };
 if (env.ENDPOINT !== undefined && !EP_OK(env.ENDPOINT)) {
@@ -84,25 +100,26 @@ if (env.NODE_ID !== undefined && !ID_FROM_ENV) {
   die('NODE_ID must be a UUID (8-4-4-4-12) or 32 hex characters.');
 }
 
-const BIN_A_ON = bool(env.BIN_A, true);
-const BIN_B_ON = bool(env.BIN_B, true);
+// The binary dialects are opt-in. B in particular must never default on: it
+// authenticates with a hash of KEY_B, and falling back to SECRET would make
+// the main key double as a dialect password that is brute-forceable offline.
+const BIN_A_ON = bool(env.BIN_A, false);
+const BIN_B_ON = bool(env.BIN_B, false);
 const BIN_ON = BIN_A_ON || BIN_B_ON;
 const hexKey = (s) => {
   const hex = String(s).replace(/-/g, '');
   return /^[0-9a-fA-F]{32}$/.test(hex) ? Buffer.from(hex, 'hex') : null;
 };
 const KEY_A_BUF = env.KEY_A_BUF === undefined ? ID : hexKey(env.KEY_A_BUF);
-const KEY_A_STR = KEY_A_BUF
-  ? (() => { const h = KEY_A_BUF.toString('hex'); return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`; })()
-  : '';
-const KEY_B_PW = env.KEY_B || SECRET;
+const KEY_B_PW = env.KEY_B === undefined ? '' : String(env.KEY_B);
 
 const KEY_B_HASH = crypto.createHash('sha224').update(KEY_B_PW, 'utf8').digest();
 
 if (env.KEY_A_BUF !== undefined && !KEY_A_BUF) {
   die('KEY_A_BUF must be a UUID (8-4-4-4-12) or 32 hex characters.');
 }
-if (env.KEY_B !== undefined && !/^[!-~]{1,200}$/.test(env.KEY_B)) {
+if (BIN_B_ON && !KEY_B_PW) die('KEY_B is required when BIN_B is on.');
+if (BIN_B_ON && !/^[!-~]{1,200}$/.test(KEY_B_PW)) {
   die('KEY_B must be 1-200 printable ASCII characters without spaces.');
 }
 
@@ -190,7 +207,6 @@ const PING_JITTER = Math.min(0.9, Math.max(0, Number(env.PING_JITTER ?? 0.3) || 
 const TLS_CERT = env.TLS_CERT ? String(env.TLS_CERT) : '';
 const TLS_KEY = env.TLS_KEY ? String(env.TLS_KEY) : '';
 const TLS_ON = !!(TLS_CERT && TLS_KEY);
-const DISCORD_TOKEN = env.DISCORD_TOKEN || '';
 
 const NOT_FOUND = '<!doctype html><html><head><meta charset="utf-8"><title>404 Not Found</title></head>' +
   '<body><h1>404 Not Found</h1></body></html>';
@@ -223,9 +239,24 @@ const SERVER_BANNER = env.SERVER_BANNER === undefined ? 'nginx/1.24.0' : String(
 
 // The public surface: the pages, the object catalogue and the headers the
 // selected preset serves.
-const FACADE = createFacade({
+const SITE = createSurface({
   profile: PROFILE,
-  siteDir: env.SITE_DIR || '',
+  // SITE_DIR is resolved against the process cwd. An empty value, or a value
+  // that is not a directory, means "serve nothing from disk" rather than
+  // letting every path fall through to the 404 body.
+  siteDir: (() => {
+    const d = env.SITE_DIR === undefined ? '' : String(env.SITE_DIR);
+    if (!d) return '';
+    const abs = path.resolve(d);
+    try { return fs.statSync(abs).isDirectory() ? abs : ''; } catch { return ''; }
+  })(),
+  // Bundled stylesheet/script assets for the generated pages.
+  assetDir: (() => {
+    const d = env.ASSET_DIR === undefined ? path.join(process.cwd(), 'public', 'assets') : String(env.ASSET_DIR);
+    if (!d) return '';
+    const abs = path.resolve(d);
+    try { return fs.statSync(abs).isDirectory() ? abs : ''; } catch { return ''; }
+  })(),
   banner: SERVER_BANNER,
   stats: () => ({ ...STATS, sessions: sessions.size }),
 });
@@ -520,7 +551,7 @@ function deny(socket, pathname = null) {
 
 const denyBytes = (pathname) => {
   if (pathname !== null) {
-    const r = FACADE.handle(pathname, 'GET', {});
+    const r = SITE.handle(pathname, 'GET', {});
     // Only a complete, small reply can stand in for the refusal. A streamed
     // object would need its whole body to be honest about Content-Length, so
     // a refused request never gets one: it gets the plain 404 instead.
@@ -782,7 +813,8 @@ function session(socket, { early, head, v2, alt = false }) {
       if (altBuf.length > MAX_BUFFER) return finish(1009, null);
       if (!altMode) {
         if (altBuf.length < 17) return;                     
-        if (BIN_A_ON && crypto.timingSafeEqual(altBuf.subarray(1, 17), KEY_A_BUF)) altMode = 'a';
+        if (BIN_A_ON && KEY_A_BUF && altBuf.length >= 17 &&
+          crypto.timingSafeEqual(altBuf.subarray(1, 17), KEY_A_BUF)) altMode = 'a';
         else if (BIN_B_ON && altBuf.length < 58 && hexish(altBuf.subarray(0, 58))) return;   
         else if (BIN_B_ON && altBuf.length >= 58 && altBuf[56] === 0x0d && altBuf[57] === 0x0a &&
           /^[0-9a-f]{56}$/i.test(altBuf.subarray(0, 56).toString('latin1'))) altMode = 'b';
@@ -812,9 +844,16 @@ function session(socket, { early, head, v2, alt = false }) {
     const p = m.payload;
     const hex32 = (s) => typeof s === 'string' && /^[0-9a-fA-F]{32}$/.test(s);
     const idb = p && hex32(p.id) ? Buffer.from(p.id, 'hex') : EMPTY;
+    // Rejecting an unknown id must not be cheaper than rejecting a bad
+    // target: resolve first for both, so the two failures cost the same and a
+    // client cannot time the answer to learn whether its key was right.
     if (idb.length !== 16 || !crypto.timingSafeEqual(idb, ID)) {
-      send(frameOp(0x1, ERR_V2));
-      return finish(4401, null);
+      const h = p && p.target && p.target.host;
+      const pt = p && p.target && p.target.port;
+      const bail = () => { if (!dead) { send(frameOp(0x1, ERR_V2)); finish(4401, null); } };
+      if (typeof h === 'string' && h && Number.isInteger(pt)) resolveTarget(h, pt, bail);
+      else bail();
+      return;
     }
     const host = p && p.target && p.target.host;
     const port = p && p.target && p.target.port;
@@ -824,8 +863,8 @@ function session(socket, { early, head, v2, alt = false }) {
     const wantPad = p && Number.isInteger(p.pad) && p.pad >= 128 && p.pad <= 65536 ? p.pad : 0;
     if (wantPad && v2 && !alt) padQ = wantPad;
     if (typeof host !== 'string' || !host || !Number.isInteger(port) || port < 1 || port > 65535) {
-      send(frameOp(0x1, ERR_V2));                       
-      return finish(4401, null);
+      send(frameOp(0x1, ERR_BAD_MSG));
+      return finish(4400, null);
     }
 
     
@@ -976,7 +1015,7 @@ export const server = http.createServer({ keepAlive: false }, (req, res) => {
 
     if (pname === null) { try { res.socket.end(raw404()); } catch {  } return; }
     STATS.requests++;
-    const r = FACADE.handle(pname, req.method, req.headers);
+    const r = SITE.handle(pname, req.method, req.headers);
     if (!r) { try { res.socket.end(raw404()); } catch {  } return; }
     if (r.stream) { streamReply(res.socket, r, req.method); return; }
     const out = rawReply(r, req.method);
@@ -1027,29 +1066,6 @@ server.on('upgrade', (req, socket, head) => {
   } catch { deny(socket, null); }   
 });
 
-async function startDiscord() {
-  if (!DISCORD_TOKEN) { log('[bot] no token configured - api only'); return; }
-  let discord;
-  try { discord = await import('discord.js'); } catch { log('[bot] discord.js not installed - api only'); return; }
-  const { Client, GatewayIntentBits, REST, Routes, SlashCommandBuilder } = discord;
-  const client = new Client({ intents: [GatewayIntentBits.Guilds] });
-  client.on('error', (e) => log('[bot] gateway error:', e?.message || e));       
-  client.once('ready', async (c) => {
-    log(`[bot] online as ${c.user.tag}`);
-    try {
-      const rest = new REST().setToken(DISCORD_TOKEN);
-      await rest.put(Routes.applicationCommands(c.application.id), {            
-        body: [new SlashCommandBuilder().setName('ping').setDescription('pong')],
-      });
-    } catch (e) { log('[bot] command registration failed:', e.message); }
-  });
-  client.on('interactionCreate', async (i) => {
-    try { if (i.isChatInputCommand() && i.commandName === 'ping') await i.reply('pong'); }
-    catch {  }
-  });
-  client.login(DISCORD_TOKEN).catch((e) => log('[bot] login failed:', e.message));
-}
-
 server.on('error', (e) => { log('[srv] listen error:', e.message); process.exit(1); });  
 
 function tlsOptions() {
@@ -1099,22 +1115,16 @@ export function start() {
 
   listener.listen(PORT, BIND, () => {
     log(`[srv] listening on ${BIND}:${PORT}`);
-    log(`[srv] surface=${PROFILE} transport=${TLS_ON ? 'tls' : 'http (expect tls at the edge)'}`);
-    
-    log('[srv] node=' + crypto.createHash('sha256').update(ID).digest('hex').slice(0, 8));
-    if (!env.ENDPOINT && ENDPOINT !== SAVED.endpoint) {
-      console.log('[srv] generated endpoint: ' + ENDPOINT + (STATE_FILE ? ' (saved to ' + STATE_FILE + ')' : ' (STATE_FILE empty - pin it with ENDPOINT)'));
+    log(`[srv] site=${PROFILE} transport=${TLS_ON ? 'tls' : 'http'}`);
+    log('[srv] build=' + crypto.createHash('sha256').update(ID).digest('hex').slice(0, 8));
+    // Secrets are environmental facts: they are never written to the log. What
+    // an operator needs to hand a client is the link, so `--links` prints the
+    // endpoint and node id and stops there.
+    if (LINK_DUMP) {
+      process.stderr.write('[links] endpoint = ' + ENDPOINT + '\n');
+      process.stderr.write('[links] node id  = ' + uuidStr(ID) + '\n');
     }
-    if (bool(env.SHOW_KEYS, false)) {
-      console.log('[srv] endpoint = ' + ENDPOINT);
-      console.log('[srv] secret   = ' + SECRET);
-      console.log('[srv] node id  = ' + ID.toString('hex') + (ID_FROM_ENV ? ' (from NODE_ID)' : ' (derived from secret)'));
-      if (BIN_A_ON) console.log('[srv] key A    = ' + KEY_A_STR);
-      if (BIN_B_ON) console.log('[srv] key B    = ' + KEY_B_PW);
-    }
-    if (BIND === '0.0.0.0' && !TLS_ON) log('[warn] plaintext origin on a public interface - correct only when something in front terminates TLS');
-    if (!env.SECRET) log('[warn] secret was generated for this run - it changes on restart; set it in the environment for a stable deployment');
-    startDiscord();
+    if (!env.SECRET) log('[warn] secret was generated for this run - set SECRET for a stable deployment');
   });
   return server;
 }

@@ -1,15 +1,32 @@
 {
   "name": "edge-static-service",
-  "version": "3.5.0",
+  "version": "3.6.1",
   "private": true,
-  "description": "Lightweight static asset and mirror HTTP service.",
+  "description": "Edge static asset and mirror service: deterministic object catalogue, Range/ETag caching, HTTP/2-less origin with a single-port TLS/plain split.",
   "type": "module",
   "main": "app.js",
+  "exports": {
+    ".": "./app.js",
+    "./site": "./site/surface.mjs"
+  },
+  "files": [
+    "app.js",
+    "site/",
+    "public/",
+    "docs/",
+    "README.md",
+    "LICENSE"
+  ],
   "engines": {
     "node": ">=18"
   },
   "scripts": {
-    "start": "node app.js"
+    "start": "node app.js",
+    "start:site": "SITE_DIR=public PROFILE=cdn PORT=8080 node app.js",
+    "check": "node --check app.js && node --check site/surface.mjs",
+    "test": "node --test test/*.test.mjs",
+    "start:links": "node app.js --links"
   },
-  "dependencies": {}
+  "dependencies": {},
+  "devDependencies": {}
 }
