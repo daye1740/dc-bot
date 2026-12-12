@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Edge Static Service</title>
+  <meta name="description" content="Static asset origin with deterministic object catalogue and Range support.">
+  <link rel="stylesheet" href="/assets/main.1b8d33.css">
+  <link rel="icon" href="/assets/img/logo.2a9c14.svg" type="image/svg+xml">
+</head>
+<body>
+  <header class="site-header">
+    <img class="logo" src="/assets/img/logo.2a9c14.svg" alt="" width="28" height="28">
+    <h1>Edge Static Service</h1>
+    <p class="tagline">Immutable asset origin &middot; Range/206 &middot; ETag/304</p>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>Status</h2>
+      <dl class="kv">
+        <dt>Objects</dt><dd id="st-objects">&mdash;</dd>
+        <dt>Catalogue</dt><dd id="st-bytes">&mdash;</dd>
+        <dt>Requests</dt><dd id="st-requests">&mdash;</dd>
+        <dt>Uptime</dt><dd id="st-uptime">&mdash;</dd>
+      </dl>
+      <p class="hint">Live counters are reported by the origin itself.</p>
+    </section>
+
+    <section class="card">
+      <h2>Endpoints</h2>
+      <ul class="links">
+        <li><a href="/api/stats">/api/stats</a> &mdash; counters as JSON</li>
+        <li><a href="/sitemap.xml">/sitemap.xml</a> &mdash; object index</li>
+        <li><a href="/robots.txt">/robots.txt</a></li>
+      </ul>
+    </section>
+  </main>
+
+  <footer>
+    <span>edge-static-service</span>
+    <span class="sep">&middot;</span>
+    <span>served from the origin</span>
+  </footer>
+
+  <script src="/assets/app.7f3a91.js" defer></script>
+</body>
+</html>
