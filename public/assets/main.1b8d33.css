@@ -1,0 +1,118 @@
+:root {
+  --fg: #1c1f23;
+  --muted: #68707a;
+  --line: #e3e5e8;
+  --bg: #fbfbfc;
+  --accent: #0b62d6;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  color: var(--fg);
+  background: var(--bg);
+  font: 14px/1.55 -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+.site-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 18px 24px;
+  background: #fff;
+  border-bottom: 1px solid var(--line);
+}
+
+.site-header h1 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.site-header .logo { display: block; }
+
+.tagline {
+  margin: 0;
+  flex-basis: 100%;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+main {
+  max-width: 960px;
+  padding: 20px 24px 40px;
+}
+
+.card {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 16px 18px;
+  margin-bottom: 16px;
+}
+
+.card h2 {
+  margin: 0 0 12px;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.kv {
+  display: grid;
+  grid-template-columns: 140px 1fr;
+  gap: 6px 12px;
+  margin: 0;
+}
+
+.kv dt { color: var(--muted); }
+.kv dd { margin: 0; font-variant-numeric: tabular-nums; }
+
+.hint { margin: 12px 0 0; color: var(--muted); font-size: 12px; }
+
+.links { margin: 0; padding-left: 18px; }
+.links li + li { margin-top: 4px; }
+
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid #edeef0; }
+th {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+td.n { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+td.h { color: #98a0aa; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+
+.err { padding: 64px 24px; }
+.err h1 { font-size: 15px; font-weight: 600; margin: 0 0 8px; }
+.err p { color: var(--muted); margin: 0 0 8px; }
+
+footer {
+  padding: 14px 24px;
+  color: #98a0aa;
+  font-size: 12px;
+  border-top: 1px solid var(--line);
+}
+
+footer .sep { margin: 0 6px; }
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fg: #e6e8eb;
+    --muted: #9aa2ac;
+    --line: #2a2f36;
+    --bg: #14171b;
+    --accent: #5aa2f5;
+  }
+  .site-header, .card { background: #1a1e23; }
+  th, td { border-bottom-color: #262b32; }
+}

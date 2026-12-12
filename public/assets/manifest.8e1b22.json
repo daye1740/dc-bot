@@ -1,0 +1,11 @@
+{
+  "name": "Edge Static Service",
+  "short_name": "edge-static",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#fbfbfc",
+  "theme_color": "#0b62d6",
+  "icons": [
+    { "src": "/assets/img/logo.2a9c14.svg", "sizes": "any", "type": "image/svg+xml" }
+  ]
+}
